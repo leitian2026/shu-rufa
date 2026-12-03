@@ -118,11 +118,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private val holdRunnable = Runnable { startHold() }
 
     // 长按气泡:按下带单字符备选的键时弹出,时长 = HOLD_MS,正好在长按触发、字符上屏的那一刻结束;
-    // 只是画一层,不改 HOLD_MS,所以长按出字的速度和以前完全一样。提前松手(当普通键打)就立刻撤掉
-    private var bubbleKey = -1
-    private var bubbleText = ""
-    private var bubbleStart = 0L
-    private val bubbleDirty = android.graphics.Rect()   // 气泡会到的最大范围(视图坐标,顶排会是负的):只重绘这一小块,并保证擦得干净
+    // 只是画一层,不改 HOLD_MS,所以长按出字的速度和以前完全一样。提前松手(当普通键打)就立刻撤掉。
+    // 气泡画在单独的 BubbleView 上(由 MyImeService 建好后设进来),不在本 View 里画:
+    // 本 View 每次重绘都要把几十个键整个重新录制一遍,气泡动画的每一帧都录一遍很浪费。
+    var bubbleHost: BubbleView? = null
+    private val holdDirty = android.graphics.Rect()   // 备选条占过的范围(视图坐标,顶排会是负的):只重绘这一小块,并保证擦得干净
 
     init {
         applyMetrics()
@@ -344,10 +344,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             drawLabel(canvas, k, r, onFace)
         }
         drawHoldPopup(canvas)
-        // 气泡动画跟随屏幕刷新率(60/90/120Hz):每个 vsync 重绘一次,只重绘气泡那一小块
-        if (drawHoldBubble(canvas)) {
-            postInvalidateOnAnimation(bubbleDirty.left, bubbleDirty.top, bubbleDirty.right, bubbleDirty.bottom)
-        }
         if (fading) postInvalidateOnAnimation()
     }
 
@@ -376,64 +372,40 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
     }
 
-    /** 长按气泡:前 55% 从键上弹大,后面渐隐,到 HOLD_MS 时恰好消失(此刻字符已上屏)。返回 true = 还要继续画。 */
-    private fun drawHoldBubble(canvas: Canvas): Boolean {
-        val i = bubbleKey
-        if (i < 0 || i >= rects.size) return false
-        val t = (SystemClock.uptimeMillis() - bubbleStart).toFloat() / HOLD_MS
-        if (t >= 1f) {
-            bubbleKey = -1
-            return false
-        }
-        val r = rects[i]
-        val popT = (t / 0.55f).coerceIn(0f, 1f)
-        val ease = 1f - (1f - popT) * (1f - popT)               // 先快后慢地弹出
-        val scale = 0.5f + 0.5f * ease
-        val alpha = if (t < 0.55f) 1f else 1f - (t - 0.55f) / 0.45f
-        val bw = r.width() * 0.9f * scale
-        val bh = r.height() * 0.9f * scale
-        val cx = r.centerX().coerceIn(bw / 2f, maxOf(bw / 2f, width - bw / 2f))
-        val bottom = r.top - r.height() * BUBBLE_GAP * ease          // 间距也按键高算,键盘高矮变了比例不变
-        val top = bottom - bh   // 顶排的键:气泡直接画到键盘视图外面,盖住上面的候选栏/标题(父布局已关掉裁剪)
-        popRect.set(cx - bw / 2f, top, cx + bw / 2f, top + bh)
-        val a = (alpha * 255).toInt().coerceIn(0, 255)
-        val oldFill = fill.color
-        val oldText = letterPaint.color
-        fill.color = palette.accent
-        fill.alpha = a
-        val cr = minOf(bw, bh) * BUBBLE_CORNER
-        canvas.drawRoundRect(popRect, cr, cr, fill)
-        letterPaint.color = palette.onAccent
-        letterPaint.alpha = a
-        val oldSize = letterPaint.textSize
-        letterPaint.textSize = minOf(bw, bh) * BUBBLE_TEXT   // 字号跟气泡大小走,键盘调大调小时和气泡保持同一比例
-        canvas.drawText(bubbleText, popRect.centerX(), popRect.centerY() + baseline(letterPaint), letterPaint)
-        letterPaint.textSize = oldSize
-        fill.color = oldFill
-        letterPaint.color = oldText
-        return true
-    }
-
-    /** 撤掉气泡并把它占过的那一块擦掉(气泡在键盘视图外面的部分,普通 invalidate() 擦不到)。 */
+    /** 撤掉气泡并把它占过的那一块擦掉。 */
     private fun stopBubble() {
-        if (bubbleKey >= 0) {
-            bubbleKey = -1
-            invalidate(bubbleDirty)
-        }
+        bubbleHost?.hide()
     }
 
-    private fun prepareBubble(i: Int) {
+    /** 在第 i 个键上方弹出气泡。气泡在 BubbleView 的坐标里画,所以先把键帽和本 View 的左右边换算过去。 */
+    private fun startBubble(i: Int, text: String) {
+        val host = bubbleHost ?: return
+        val box = host.parent as? View ?: return
+        var ox = 0f
+        var oy = 0f
+        var v: View = this
+        while (v !== box) {
+            ox += v.left - v.scrollX
+            oy += v.top - v.scrollY
+            v = v.parent as? View ?: return
+        }
         val r = rects[i]
-        val m = r.height() * 0.05f
-        val bw = r.width() * 0.9f
-        val bh = r.height() * 0.9f
-        val cx = r.centerX().coerceIn(bw / 2f, maxOf(bw / 2f, width - bw / 2f))
-        bubbleDirty.set(
-            (cx - bw / 2f - m).toInt(),
-            (r.top - r.height() * BUBBLE_GAP - bh - m).toInt(),
-            (cx + bw / 2f + m).toInt() + 1,
-            r.top.toInt() + 1,
+        host.show(
+            r.left + ox, r.top + oy, r.right + ox, r.bottom + oy, ox, ox + width,
+            text, palette.accent, palette.onAccent, letterPaint.typeface, HOLD_MS,
         )
+    }
+
+    /** 备选条的范围(只重绘这一块);还没显示过就整块重绘。 */
+    private fun invalidateHold() {
+        if (holdDirty.isEmpty()) invalidate() else invalidate(holdDirty)
+    }
+
+    /** 备选条收起:把它占过的范围擦干净(顶排的备选条在键盘视图外面,普通 invalidate() 擦不到)。 */
+    private fun eraseHold() {
+        if (holdDirty.isEmpty()) return
+        postInvalidateOnAnimation(holdDirty.left, holdDirty.top, holdDirty.right, holdDirty.bottom)
+        holdDirty.setEmpty()
     }
 
     /** 按下时高亮,松手立刻恢复,没有渐隐动画。 */
@@ -690,8 +662,15 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         var left = if (holdFlip) r.right - holdCell * n else r.left
         left = left.coerceIn(0f, maxOf(0f, width - holdCell * n))
         holdLeft = left
-        holdTop = maxOf(0f, r.top - r.height() - context.dpf(6f))
-        invalidate()
+        // 顶排的键:备选条直接画到键盘视图外面,盖住上面的候选栏(父布局已关掉裁剪,和长按气泡一样),不盖住按下的键
+        holdTop = r.top - r.height() - context.dpf(6f)
+        holdDirty.set(
+            holdLeft.toInt() - 2,
+            holdTop.toInt() - 2,
+            (holdLeft + holdCell * n).toInt() + 3,
+            (holdTop + r.height() + shadowH).toInt() + 3,
+        )
+        invalidate(holdDirty)
     }
 
     private fun moveHold(x: Float) {
@@ -699,7 +678,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (kotlin.math.abs(x - holdDownX) < context.dpf(6f)) {
             if (holdSel != 0) {
                 holdSel = 0
-                invalidate()
+                invalidateHold()
             }
             return
         }
@@ -709,7 +688,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (k != holdSel) {
             holdSel = k
             Haptics.tap(this@KeyboardView, HapticFeedbackConstants.CLOCK_TICK)
-            invalidate()
+            invalidateHold()
         }
     }
 
@@ -721,6 +700,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         holdOptions = null
         holdSel = 0
         stopBubble()
+        eraseHold()
     }
 
     private fun pointerDown(id: Int, x: Float, y: Float) {
@@ -738,12 +718,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             holdPointer = id
             holdDownX = x
             val only = holdOpts.singleOrNull()
-            if (only != null) {
-                prepareBubble(i)
-                bubbleKey = i
-                bubbleText = only
-                bubbleStart = SystemClock.uptimeMillis()
-            }
+            if (only != null) startBubble(i, only)
             uiHandler.postDelayed(holdRunnable, HOLD_MS)
             invalidate()
             return
@@ -787,6 +762,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             holdKey = -1
             holdPointer = -1
             holdSel = 0
+            eraseHold()
         }
         val i = pointerKey.get(id, -1)
         if (i < 0) {
@@ -847,8 +823,5 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         const val REPEAT_DELAY_MS = 420L
         const val REPEAT_INTERVAL_MS = 55L
         const val HOLD_MS = 330L
-        const val BUBBLE_GAP = 0.09f      // 气泡离键帽的间距 / 键高
-        const val BUBBLE_CORNER = 0.25f   // 圆角 / 气泡短边
-        const val BUBBLE_TEXT = 0.66f     // 字号 / 气泡短边
     }
 }

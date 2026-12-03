@@ -643,6 +643,8 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             { applyHintFix() },
         )
         val kb = KeyboardView(this, this)
+        val bubble = BubbleView(this)   // 长按气泡单独画在键盘上方这一层(见 BubbleView),不让气泡动画每帧都重画整个键盘
+        kb.bubbleHost = bubble
         val emoji = EmojiPanelView(this, object : EmojiPanelView.Listener {
             override fun onEmoji(emoji: String) {
                 currentInputConnection?.commitText(emoji, 1)
@@ -890,6 +892,13 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            addView(
+                bubble,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
             addView(
@@ -4254,9 +4263,12 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    private var clipToast: android.widget.Toast? = null
+
     private fun clipNotice(msg: String) {
         if (diag) AppLog.d("MyIme", "clip rejected: $msg")
-        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
+        clipToast?.cancel()   // 连着几次提示只留最新一条,不排队(排队的提示会在屏幕上挂很久)
+        clipToast = android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).also { it.show() }
     }
 
     /**
