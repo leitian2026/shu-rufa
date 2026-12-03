@@ -265,6 +265,36 @@ public final class UserFreq {
         ensureLoaded();
         long ts = stamp();
         byText.put(text, ts);
+        putPair(code, text, ts);
+        dirty = true;
+        learned++;
+        if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
+    }
+
+    /**
+     * 笔画页单字用:选了 text,编码是 code(已经打出的笔画)时,从 minLen 笔到 code 全长,每个前缀都记一笔。
+     * 这样打到三笔、四笔选同一个字,记录会汇到同一批编码里,不会因为输入长度不同而各记各的
+     * (否则在某个长度下偶尔选过的别的字,会压过在别的长度下常选的字)。
+     * 一次选字只算一次学习(时间戳、已学次数都只加一次),只在选字的那一下多几次哈希表写入,查询不受影响。
+     * code 比 minLen 短时只记 code 本身。
+     */
+    public synchronized void learnPrefixes(String code, String text, int minLen) {
+        if (text == null || code == null || text.isEmpty() || code.isEmpty()) return;
+        if (badChars(text) || badChars(code)) return;
+        ensureLoaded();
+        long ts = stamp();
+        byText.put(text, ts);
+        int n = code.length();
+        for (int len = Math.min(Math.max(minLen, 1), n); len <= n; len++) {
+            putPair(len == n ? code : code.substring(0, len), text, ts);
+        }
+        dirty = true;
+        learned++;
+        if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
+    }
+
+    /** 记一条「编码 + 词」:更新配对时间,并把这个词放到这个编码的最近几次选择最前面。调用方已加锁。 */
+    private void putPair(String code, String text, long ts) {
         byPair.put(code + "\t" + text, ts);
         Win w = byCode.get(code);
         int n = w == null ? 0 : Math.min(w.texts.length, WINDOW - 1);
@@ -277,9 +307,6 @@ public final class UserFreq {
             s[i + 1] = w.stamps[i];
         }
         byCode.put(code, new Win(t, s));
-        dirty = true;
-        learned++;
-        if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
     }
 
     /** 本进程里自己学了多少次(不含从别的手机合并进来的)。 */

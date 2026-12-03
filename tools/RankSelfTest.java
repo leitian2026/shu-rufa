@@ -5,7 +5,7 @@
 //         tools/stub/com/example/myime/ErrorHint.java tools/RankSelfTest.java
 //   java -cp /tmp/ranktest RankSelfTest
 // 覆盖:选了就排第一;同音高频字(的/得)的窗口规则;层级(这个编码 > 两词接词 > 一词接词 > 别的编码 > 词频);
-//       时间戳严格递增;存盘重读;0.11 以前按次数存的旧文件迁移;超过上限删最久没用的;接词记录同理;非法字符。
+//       笔画单字按已打笔画的各个前缀记(learnPrefixes);时间戳严格递增;存盘重读;0.11 以前按次数存的旧文件迁移;超过上限删最久没用的;接词记录同理;非法字符。
 import com.example.myime.*;
 import java.io.*;
 import java.nio.file.*;
@@ -210,6 +210,42 @@ public class RankSelfTest {
         check(big.next(null, "a" + (20_599 % 50)).contains("b20599"), "接词:最近的还在");
         c1.clear();
         check(c1.count() == 0 && c1.next(null, "吃").isEmpty(), "接词清除");
+
+        // 14. 笔画单字:已打笔画的每个前缀都记一笔(learnPrefixes),打到三笔、四笔选同一个字记录汇在一起
+        UserFreq spf1 = new UserFreq(tmp("sp.txt"));
+        long before = spf1.learnedCount();
+        spf1.learnPrefixes("pshs", "什", 2);
+        check(spf1.learnedCount() == before + 1, "一次选字只算一次学习");
+        check(spf1.pairStamp("ps", "什") != 0 && spf1.pairStamp("psh", "什") != 0 && spf1.pairStamp("pshs", "什") != 0, "两笔、三笔、四笔下都记了");
+        check(spf1.pairStamp("p", "什") == 0, "一笔不记(minLen=2)");
+        check(spf1.textStamp("什") != 0, "字本身也记了");
+        UserFreq stf = new UserFreq(tmp("st.txt"));
+        stf.learnPrefixes("psh", "什", 2);
+        stf.learnPrefixes("pshs", "什", 2);
+        stf.learnPrefixes("psh", "什", 2);
+        stf.learnPrefixes("psh", "做", 2);
+        check(order(stf, "psh", "做", "什").equals(List.of("什", "做")), "三笔下什选 3 次、做 1 次:什仍第一(窗口里次数多)");
+        check(order(stf, "pshs", "做", "什").get(0).equals("什"), "四笔下什也是第一");
+        // 对照:只按打的那一串记(旧做法),做在三笔下选过一次就压过四笔下常选的什
+        UserFreq oldWay = new UserFreq(tmp("old.txt"));
+        for (int i = 0; i < 3; i++) oldWay.learn("pshs", "什");
+        oldWay.learn("psh", "做");
+        check(order(oldWay, "psh", "做", "什").get(0).equals("做"), "对照:旧做法下做压过什(这就是要修的现象)");
+        UserFreq shf = new UserFreq(tmp("sh.txt"));
+        shf.learnPrefixes("h", "一", 2);
+        check(shf.pairStamp("h", "一") != 0 && shf.hasLearned(), "只打一笔:只记这一笔本身");
+        UserFreq bad = new UserFreq(tmp("bad.txt"));
+        bad.learnPrefixes("ps\th", "什", 2);
+        bad.learnPrefixes("psh", "什\n", 2);
+        bad.learnPrefixes("", "什", 2);
+        bad.learnPrefixes("psh", "", 2);
+        check(!bad.hasLearned(), "非法字符、空串都不记");
+        File spf = tmp("sp2.txt");
+        UserFreq pf1 = new UserFreq(spf);
+        pf1.learnPrefixes("pshs", "什", 2);
+        pf1.saveIfDirty();
+        UserFreq pf2 = new UserFreq(spf);
+        check(pf2.pairStamp("psh", "什") != 0 && pf2.pairStamp("pshs", "什") != 0 && pf2.pairStamp("ps", "什") != 0, "存盘重读后各前缀都在");
 
         System.out.println(fails == 0 ? "\nALL PASS" : "\nFAILED: " + fails);
         System.exit(fails == 0 ? 0 : 1);

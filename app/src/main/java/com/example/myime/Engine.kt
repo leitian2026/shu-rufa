@@ -1213,7 +1213,18 @@ class StrokeEngine(
     }
 
     override fun learn(code: String, text: String) {
-        user?.learn(code, text)
+        // 单字且是纯笔画:已打出的每个前缀都记一笔(从两笔起),打到几笔选它都算「在这串笔画下选过」。
+        // 词、带 * 的输入保持原样只记这一串。只在选字时跑一次,查询不受影响
+        if (user != null && text.codePointCount(0, text.length) == 1 && isPlainStrokes(code)) {
+            user.learnPrefixes(code, text, 2)
+        } else {
+            user?.learn(code, text)
+        }
+    }
+
+    private fun isPlainStrokes(code: String): Boolean {
+        for (ch in code) if (ch != 'h' && ch != 's' && ch != 'p' && ch != 'n' && ch != 'z') return false
+        return code.isNotEmpty()
     }
 
     private fun matches(id: Int, code: String, exact: Boolean = false): Boolean {
