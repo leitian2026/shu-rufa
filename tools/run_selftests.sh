@@ -71,6 +71,8 @@ run_test ClipSyncSelfTest "ClipSyncCore BackupCrypto"
 run_test ClipRelayStaleSelfTest "ClipRelayCore ClipSyncCore BackupCrypto"
 run_test RelayDnsSelfTest "RelayDnsCore"
 run_test CharsSelfTest "$PIN"
+run_test UserEnglishSelfTest "SafeFile UserEnglish"
+run_test EnglishPoolSelfTest "EnglishPool"
 run_test PerfSelfTest "$PIN Typo GramPack SentenceDecoder" "" SentenceSelfTest
 
 

@@ -1,6 +1,5 @@
 package com.example.myime
 
-import java.util.PriorityQueue
 import kotlin.math.abs
 
 /**
@@ -75,33 +74,18 @@ class EnglishEngine(
         out.add(Candidate(literalOf(typed, lower), n, 0))
         seen.add(lower)
 
-        val rank = HashMap<String, Int>()
-        if (context != null) {
-            val s = succ[context]
-            if (s != null) for (i in s.indices) rank[s[i]] = i
-        }
-
-        // 1. 词表前缀补全:先按 词频+联想 选出一批
+        // 1. 词表前缀补全:先按 词频+联想 选出一批。
+        // 联想加分只有上一个词的后继词才有,所以区间里的词只按词频选,后继词单独算(EnglishPool),不对每个词查哈希表。
         val lo = lowerBound(keys, lower)
         val hi = lowerBound(keys, lower + '\uffff')
-        val heap = PriorityQueue<Long>()
-        val useRank = rank.isNotEmpty()
-        for (j in lo until hi) {
-            if (((j - lo) and 1023) == 0 && stale()) return out
-            var s = freqs[ids[j]]
-            if (useRank) {
-                val r = rank[keys[j]]
-                if (r != null) s += 700 - 90 * r
-            }
-            val key = (s.toLong() shl 32) or ids[j].toLong()
-            if (heap.size < POOL || key > heap.peek()) {
-                heap.add(key)
-                if (heap.size > POOL) heap.poll()
-            }
-        }
+        val succList = if (context != null) succ[context] else null
+        val pooled = EnglishPool.pick(
+            keys, ids, freqs, lowerById, exact, lo, hi, lower, succList, POOL,
+            EnglishPool.Stale { stale() },
+        ) ?: return out
         val scored = ArrayList<Pair<String, Int>>()
         val inPool = HashSet<String>()
-        for (v in heap) {
+        for (v in pooled) {
             val id = (v and 0xFFFFFFFFL).toInt()
             val s = (v shr 32).toInt()
             val lw = lowerById[id]
