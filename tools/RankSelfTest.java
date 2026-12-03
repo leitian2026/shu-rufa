@@ -5,7 +5,7 @@
 //         tools/stub/com/example/myime/ErrorHint.java tools/RankSelfTest.java
 //   java -cp /tmp/ranktest RankSelfTest
 // 覆盖:选了就排第一;同音高频字(的/得)的窗口规则;层级(这个编码 > 两词接词 > 一词接词 > 别的编码 > 词频);
-//       笔画单字按已打笔画的各个前缀记(learnPrefixes);时间戳严格递增;存盘重读;0.11 以前按次数存的旧文件迁移;超过上限删最久没用的;接词记录同理;非法字符。
+//       笔画单字按已打笔画的各个前缀记(learnPrefixes);时间戳严格递增;存盘重读;0.11 以前按次数存的旧文件迁移;超过上限删最久没用的(存盘时整理);存盘和选字并发不丢更新;接词记录同理;非法字符。
 import com.example.myime.*;
 import java.io.*;
 import java.nio.file.*;
@@ -163,7 +163,9 @@ public class RankSelfTest {
         // 10. 超过上限删最久没用的
         UserFreq p = new UserFreq(tmp("prune.txt"));
         for (int i = 0; i <= 20_000; i++) p.learn("c", "w" + i);
-        check(p.count() <= 15_000 + 1, "超过 2 万条后收缩到约 1.5 万 (实际 " + p.count() + ")");
+        check(p.count() == 20_001, "选字(learn)时不整理:超过上限也先不删,整理放到存盘时 (实际 " + p.count() + ")");
+        p.saveIfDirty();
+        check(p.count() <= 15_000 + 1, "存盘时超过 2 万条后收缩到约 1.5 万 (实际 " + p.count() + ")");
         check(p.textStamp("w0") == 0L, "最久没用的被删了");
         check(p.textStamp("w20000") != 0L && p.textStamp("w19000") != 0L, "最近的都在");
         check(p.recent("c") != null && p.recent("c")[0].equals("w20000"), "窗口里最新的在前");
@@ -246,6 +248,44 @@ public class RankSelfTest {
         pf1.saveIfDirty();
         UserFreq pf2 = new UserFreq(spf);
         check(pf2.pairStamp("psh", "什") != 0 && pf2.pairStamp("pshs", "什") != 0 && pf2.pairStamp("ps", "什") != 0, "存盘重读后各前缀都在");
+
+        // 15. 存盘不占着对象锁:存盘和选字同时跑,没有丢更新、没有死锁;清除会等存盘写完
+        File cf15 = tmp("conc.txt");
+        UserFreq cu = new UserFreq(cf15);
+        final int N15 = 4000;
+        Thread learner = new Thread(() -> { for (int i = 0; i < N15; i++) cu.learn("c" + (i % 20), "w" + i); });
+        Thread saver = new Thread(() -> { for (int i = 0; i < 40; i++) { cu.saveIfDirty(); Thread.yield(); } });
+        learner.start(); saver.start();
+        learner.join(10_000); saver.join(10_000);
+        check(!learner.isAlive() && !saver.isAlive(), "存盘和选字同时跑:没有死锁");
+        cu.saveIfDirty();
+        UserFreq cr = new UserFreq(cf15);
+        boolean all15 = cr.count() == N15;
+        check(all15, "存盘和选字同时跑后,最后一次存盘包含全部 " + N15 + " 条 (实际 " + cr.count() + ")");
+        check(cr.textStamp("w" + (N15 - 1)) != 0L && cr.textStamp("w0") != 0L, "最新和最早的都在");
+        cu.learn("zz", "新");
+        cu.clear();
+        cu.saveIfDirty();
+        check(!new UserFreq(cf15).hasLearned() && !cu.hasLearned(), "清除后存盘不会把旧数据写回去");
+        // 写失败时「有改动」标记放回去,下次还会存
+        File blocked = tmp("blocked.txt");
+        UserFreq bf = new UserFreq(blocked);
+        bf.learn("a", "甲");
+        SafeFile.setFrozen(true);
+        bf.saveIfDirty();
+        SafeFile.setFrozen(false);
+        check(!blocked.exists(), "还原备份期间(冻结)不写文件");
+        bf.saveIfDirty();
+        check(new UserFreq(blocked).textStamp("甲") != 0L, "写失败后下次存盘还会存(标记放回去了)");
+        // 接词:存盘同样不丢更新
+        File chf = tmp("chconc.txt");
+        UserChain cc = new UserChain(chf);
+        Thread cl = new Thread(() -> { for (int i = 0; i < 3000; i++) cc.learn("甲" + (i % 30), "乙" + i); });
+        Thread cs = new Thread(() -> { for (int i = 0; i < 30; i++) { cc.saveIfDirty(); Thread.yield(); } });
+        cl.start(); cs.start();
+        cl.join(10_000); cs.join(10_000);
+        cc.saveIfDirty();
+        check(!cl.isAlive() && !cs.isAlive() && new UserChain(chf).count() == cc.count(), "接词:存盘和学习同时跑,最后存的和内存里一样 (" + cc.count() + ")");
 
         System.out.println(fails == 0 ? "\nALL PASS" : "\nFAILED: " + fails);
         System.exit(fails == 0 ? 0 : 1);

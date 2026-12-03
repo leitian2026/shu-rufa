@@ -2597,11 +2597,13 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             val result = try {
                 (engine as? PinyinEngine)?.stale = { gen != queryGen }   // 查询中途又有新按键,贵的几步就不做了
                 (engine as? EnglishEngine)?.stale = { gen != queryGen }  // 英文前缀和纠错扫描也能被后来的按键打断
+                val isStale: () -> Boolean = { gen != queryGen }   // 笔画查询的取消函数:按参数传,不存在引擎里(主线程同步查不会误用)
                 val found: List<Candidate> = when {
-                    wordMode && engine is StrokeEngine -> engine.queryWords(code, pe, exact)
-                    exact && engine is StrokeEngine -> engine.queryExact(code)
+                    wordMode && engine is StrokeEngine -> engine.queryWords(code, pe, exact, isStale)
+                    exact && engine is StrokeEngine -> engine.queryExact(code, isStale)
                     // 反查索引第一次用时在这里(后台线程)建
                     se != null && strokes != null && engine is PinyinEngine -> engine.queryFiltered(code, se.firstStrokes(strokes))
+                    engine is StrokeEngine -> engine.queryCancellable(code, isStale)
                     else -> engine.query(code)
                 }
                 ErrorHint.clear("query")

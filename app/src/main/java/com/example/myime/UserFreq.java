@@ -268,7 +268,7 @@ public final class UserFreq {
         putPair(code, text, ts);
         dirty = true;
         learned++;
-        if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
+        // 超过上限的整理不在这里做(选字发生在主线程,排序几万条会卡一下),放到 saveIfDirty 里在后台线程做
     }
 
     /**
@@ -290,7 +290,7 @@ public final class UserFreq {
         }
         dirty = true;
         learned++;
-        if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
+        // 超过上限的整理不在这里做(选字发生在主线程,排序几万条会卡一下),放到 saveIfDirty 里在后台线程做
     }
 
     /** 记一条「编码 + 词」:更新配对时间,并把这个词放到这个编码的最近几次选择最前面。调用方已加锁。 */
@@ -494,32 +494,53 @@ public final class UserFreq {
         for (Map.Entry<String, Long> e : byText.entrySet()) f.accept(e.getKey(), e.getValue());
     }
 
-    public synchronized void saveIfDirty() {
-        if (!dirty) return;
-        try {
-            SafeFile.write(file, w -> {
-                for (Map.Entry<String, Long> e : byText.entrySet()) w.write("T\t" + e.getKey() + "\t" + e.getValue() + "\n");
-                for (Map.Entry<String, Long> e : byPair.entrySet()) w.write("P\t" + e.getKey() + "\t" + e.getValue() + "\n");
-                for (Map.Entry<String, Win> e : byCode.entrySet()) {
-                    Win x = e.getValue();
-                    for (int i = 0; i < x.texts.length; i++) {
-                        w.write("W\t" + e.getKey() + "\t" + x.texts[i] + "\t" + x.stamps[i] + "\n");
+    /** 同一时刻只让一个线程写文件;加锁顺序固定为 saveLock → this,不会死锁。 */
+    private final Object saveLock = new Object();
+
+    /**
+     * 存盘。写文件很慢(几万行,隔一阵还要刷盘),所以不能一直占着对象锁:选字(learn)在主线程,要是等在这把锁上,
+     * 键盘收起后台存盘时马上又选字就会卡住。这里只在锁里做两件很快的事:清「有改动」标记、整理超限的记录;
+     * 写文件在锁外遍历 ConcurrentHashMap(弱一致,窗口对象不可变)。写的过程中又有新学的会重新标上「有改动」,下次再存,不会丢。
+     * 写失败把标记放回去。
+     */
+    public void saveIfDirty() {
+        synchronized (saveLock) {
+            synchronized (this) {
+                if (!dirty) return;
+                dirty = false;
+                if (byText.size() > MAX_ENTRIES || byPair.size() > MAX_PAIRS) prune();
+            }
+            try {
+                SafeFile.write(file, w -> {
+                    for (Map.Entry<String, Long> e : byText.entrySet()) w.write("T\t" + e.getKey() + "\t" + e.getValue() + "\n");
+                    for (Map.Entry<String, Long> e : byPair.entrySet()) w.write("P\t" + e.getKey() + "\t" + e.getValue() + "\n");
+                    for (Map.Entry<String, Win> e : byCode.entrySet()) {
+                        Win x = e.getValue();
+                        for (int i = 0; i < x.texts.length; i++) {
+                            w.write("W\t" + e.getKey() + "\t" + x.texts[i] + "\t" + x.stamps[i] + "\n");
+                        }
                     }
+                });
+                ErrorHint.INSTANCE.clear("learn");
+            } catch (Exception e) {
+                synchronized (this) {
+                    dirty = true;
                 }
-            });
-            dirty = false;
-            ErrorHint.INSTANCE.clear("learn");
-        } catch (Exception e) {
-            ErrorHint.INSTANCE.set("learn", ErrorHint.INSTANCE.of("用词习惯保存失败", e));
+                ErrorHint.INSTANCE.set("learn", ErrorHint.INSTANCE.of("用词习惯保存失败", e));
+            }
         }
     }
 
-    public synchronized void clear() {
-        loaded = true;
-        byText.clear();
-        byPair.clear();
-        byCode.clear();
-        dirty = false;
-        SafeFile.deleteAll(file);
+    public void clear() {
+        synchronized (saveLock) {   // 等正在写的存盘写完,不让它在清除之后又把旧数据写回去
+            synchronized (this) {
+                loaded = true;
+                byText.clear();
+                byPair.clear();
+                byCode.clear();
+                dirty = false;
+                SafeFile.deleteAll(file);
+            }
+        }
     }
 }

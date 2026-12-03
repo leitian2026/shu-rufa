@@ -1056,15 +1056,21 @@ class StrokeEngine(
         }
     }
 
-    override fun query(code: String): List<Candidate> = search(code, false)
+    override fun query(code: String): List<Candidate> = search(code, false, null)
+
+    /**
+     * 后台查询线程用:cancel() 为 true(已经有更新的按键)就中途放弃、返回空列表,这次的结果反正会被丢掉。
+     * 取消函数是参数传进来的,不存在引擎里:主线程上同步查一次(按空格时候选还没回来)不会误用到旧查询留下的「已过期」标记。
+     */
+    fun queryCancellable(code: String, cancel: () -> Boolean): List<Candidate> = search(code, false, cancel)
 
     /**
      * 整字:只要笔画数刚好等于输入的字(* 代表任意一笔,所以 h***** 就是「横开头、一共 6 画」)。
      * 不带 * 时编码必须正好等于输入,只是一小段连续区间,比前缀查询还快。
      */
-    fun queryExact(code: String): List<Candidate> = search(code, true)
+    fun queryExact(code: String, cancel: (() -> Boolean)? = null): List<Candidate> = search(code, true, cancel)
 
-    private fun search(code: String, exact: Boolean): List<Candidate> {
+    private fun search(code: String, exact: Boolean, cancel: (() -> Boolean)?): List<Candidate> {
         if (code.isEmpty()) return emptyList()
         val star = code.indexOf('*')
         val prefix = if (star < 0) code else code.substring(0, star)
@@ -1104,14 +1110,17 @@ class StrokeEngine(
             if (size < SLOTS) size++
         }
 
+        // 前缀很短(一两笔)时要扫几万条:每 4096 条问一次「有没有更新的按键」,有就不扫了(结果会被丢掉)
         if (prefix.isEmpty()) {
             for (j in ids.indices) {
+                if (cancel != null && (j and SCAN_CHECK) == SCAN_CHECK && cancel()) return emptyList()
                 if (matches(ids[j], code, exact)) offer(ids[j])
             }
         } else {
             val lo = lowerBound(keys, prefix)
             val hi = lowerBound(keys, if (exact && star < 0) prefix + '\u0000' else prefix + '\uffff')
             for (j in lo until hi) {
+                if (cancel != null && ((j - lo) and SCAN_CHECK) == SCAN_CHECK && cancel()) return emptyList()
                 val id = ids[j]
                 if ((star < 0 && !exact) || matches(id, code, exact)) offer(id)
             }
@@ -1139,12 +1148,13 @@ class StrokeEngine(
      * 拼音词库(dict)还没加载好时只有这几个单字候选;加载完服务会再查一次。
      * 尾巴是空段(hs')表示第二个字任意,只要是两个字以上、第一个字对得上的词。
      */
-    fun queryWords(code: String, dict: PinyinEngine?, exact: Boolean = false): List<Candidate> {
+    fun queryWords(code: String, dict: PinyinEngine?, exact: Boolean = false, cancel: (() -> Boolean)? = null): List<Candidate> {
         val segs = code.split('\'')
         val first = segs[0]
         if (first.isEmpty()) return emptyList()
-        val chars = search(first, exact)   // 整字开着时,每一段都要笔画数刚好
+        val chars = search(first, exact, cancel)   // 整字开着时,每一段都要笔画数刚好
         if (chars.isEmpty()) return emptyList()
+        if (cancel != null && cancel()) return emptyList()   // 取词前再问一次:取词要扫词库,有更新的按键就不做了
         val out = ArrayList<Candidate>()
         if (dict != null) {
             val u = user?.takeIf { it.hasLearned() }
@@ -1239,6 +1249,7 @@ class StrokeEngine(
     private companion object {
         const val MAX = 40
         const val SLOTS = 80   // 同一个字可能有几种笔顺,多取一些再去重
+        const val SCAN_CHECK = 4095   // 扫描里每 4096 条检查一次「是否已过期」(掩码)
         const val WORD_MAX = 30         // 笔画组词最多给几个词
         const val WORD_SCAN_CAP = 8000  // 一次最多看几个词(常用字开头的词有几千个,扫描量有上限,手机上一次按键约十几毫秒)
         const val WORD_PARTIAL = 8      // 后面跟几个「只上屏第一个字」的候选

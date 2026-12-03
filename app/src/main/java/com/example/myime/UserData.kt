@@ -248,15 +248,22 @@ object UserData {
     fun englishPick(ctx: Context): UserFreq =
         pickData ?: UserFreq(File(dir(ctx), "english_pick.txt")).also { pickData = it }
 
-    @Synchronized
+    /** 存盘不占着 UserData 的锁:各个 saveIfDirty 写文件很慢,占着锁会让别处取 UserData.chain(...) 等数据对象的线程(查询线程)一起等。 */
     fun saveAll() {
-        pickData?.saveIfDirty()
-        pinyinFreq?.saveIfDirty()
-        strokeFreq?.saveIfDirty()
-        englishData?.saveIfDirty()
-        chainData?.saveIfDirty()
-        wordsData?.saveIfDirty()
-        charsData?.saveIfDirty()
+        val pk = synchronized(this) { pickData }
+        val pf = synchronized(this) { pinyinFreq }
+        val sf = synchronized(this) { strokeFreq }
+        val en = synchronized(this) { englishData }
+        val ch = synchronized(this) { chainData }
+        val wd = synchronized(this) { wordsData }
+        val cs = synchronized(this) { charsData }
+        pk?.saveIfDirty()
+        pf?.saveIfDirty()
+        sf?.saveIfDirty()
+        en?.saveIfDirty()
+        ch?.saveIfDirty()
+        wd?.saveIfDirty()
+        cs?.saveIfDirty()
     }
 
     fun clearAll(ctx: Context) {

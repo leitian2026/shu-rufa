@@ -265,27 +265,47 @@ public final class UserChain {
         }
     }
 
-    public synchronized void saveIfDirty() {
-        if (!dirty) return;
-        try {
-            SafeFile.write(file, w -> {
+    private final Object saveLock = new Object();   // 同一时刻只一个线程写文件;加锁顺序固定为 saveLock → this
+
+    /**
+     * 存盘。整理(prune)会清空再重建 map,所以要在锁里把行拷出来(几毫秒),写文件(慢)放到锁外:
+     * 联想 / 接词的 learn 在查询线程上,不能等在存盘上。写失败把「有改动」标记放回去。
+     */
+    public void saveIfDirty() {
+        synchronized (saveLock) {
+            List<String> rows;
+            synchronized (this) {
+                if (!dirty) return;
+                rows = new ArrayList<>();
                 for (Map.Entry<String, ConcurrentHashMap<String, Long>> a : map.entrySet()) {
                     for (Map.Entry<String, Long> b : a.getValue().entrySet()) {
-                        w.write("C\t" + a.getKey() + "\t" + b.getKey() + "\t" + b.getValue() + "\n");
+                        rows.add("C\t" + a.getKey() + "\t" + b.getKey() + "\t" + b.getValue() + "\n");
                     }
                 }
-            });
-            dirty = false;
-            ErrorHint.INSTANCE.clear("learn");
-        } catch (Exception e) {
-            ErrorHint.INSTANCE.set("learn", ErrorHint.INSTANCE.of("用词习惯保存失败", e));
+                dirty = false;
+            }
+            try {
+                SafeFile.write(file, w -> {
+                    for (String r : rows) w.write(r);
+                });
+                ErrorHint.INSTANCE.clear("learn");
+            } catch (Exception e) {
+                synchronized (this) {
+                    dirty = true;
+                }
+                ErrorHint.INSTANCE.set("learn", ErrorHint.INSTANCE.of("用词习惯保存失败", e));
+            }
         }
     }
 
-    public synchronized void clear() {
-        loaded = true;
-        map.clear();
-        dirty = false;
-        SafeFile.deleteAll(file);
+    public void clear() {
+        synchronized (saveLock) {
+            synchronized (this) {
+                loaded = true;
+                map.clear();
+                dirty = false;
+                SafeFile.deleteAll(file);
+            }
+        }
     }
 }
