@@ -94,6 +94,20 @@ class BubbleView(context: Context) : View(context) {
     }
 
     /** 前 55% 从键上弹大,后面渐隐,到时间时恰好消失(此刻字符已上屏)。 */
+    /**
+     * 父布局是 wrap_content 时不占高度:默认的 onMeasure 会取到整屏高度,
+     * 把整个键盘盒子撑成全屏(键盘被挤到屏幕顶端)。盒子按键盘实际高度定下来后会再用精确高度测一次。
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(heightMeasureSpec)
+        } else {
+            0
+        }
+        setMeasuredDimension(w, h)
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (!on) return
         val t = (SystemClock.uptimeMillis() - start).toFloat() / durMs
