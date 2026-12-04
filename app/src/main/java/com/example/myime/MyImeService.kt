@@ -2839,33 +2839,32 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     /**
-     * 中文候选(拼音/笔画,含联想词)里,某个词有对应的表情,就把表情(kind=3)紧跟在这个词后面。
-     * 表情不会排在第一位,所以空格/标点自动上屏的仍是原来的第一候选;最多插 4 个,免得候选栏被表情占满。
+     * 中文候选(拼音/笔画,含联想词)里,某个词有对应的表情,就把表情(kind=3)放在整个候选列表的**最后**(0.49.2 起)。
+     * 以前是紧跟在对应的词后面,每多一个有表情的词,后面的候选就往后挤一两格,所以多打一个字母,第 2、3 个候选的位置就会变;
+     * 现在真候选的位置不受表情影响。表情不会排在第一位,空格/标点自动上屏的仍是原来的第一候选;
+     * 按候选从前到后找,最多放 4 个(每个词最多 2 个,同一个表情不重复),免得候选栏被表情占满。
      */
     private fun withEmoji(list: List<Candidate>): List<Candidate> {
         if (list.isEmpty() || (mode != Mode.PINYIN && mode != Mode.STROKE)) return list
         val map = EmojiWords.map ?: return list
-        var out: ArrayList<Candidate>? = null
-        var added = 0
-        for (i in list.indices) {
-            val c = list[i]
-            val es = if (added < 4 && c.kind != 3) map[c.text] else null
-            if (es == null) {
-                out?.add(c)
-                continue
-            }
-            if (out == null) {
-                out = ArrayList(list.size + 4)
-                for (j in 0 until i) out.add(list[j])
-            }
-            out.add(c)
+        var extra: ArrayList<Candidate>? = null
+        val seenE = HashSet<String>()
+        for (c in list) {
+            if (extra != null && extra.size >= 4) break
+            if (c.kind == 3) continue
+            val es = map[c.text] ?: continue
             for (e in es) {
-                if (added >= 4) break
-                out.add(Candidate(e, c.consumed, 3))
-                added++
+                if (extra != null && extra.size >= 4) break
+                if (!seenE.add(e)) continue
+                if (extra == null) extra = ArrayList(4)
+                extra.add(Candidate(e, c.consumed, 3))
             }
         }
-        return out ?: list
+        if (extra == null) return list
+        val out = ArrayList<Candidate>(list.size + extra.size)
+        out.addAll(list)
+        out.addAll(extra)
+        return out
     }
 
     private fun clearCandidates() {

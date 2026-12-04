@@ -845,7 +845,6 @@ class PinyinEngine(
         val fuzzyRoom = if (fi != null && cn != null) maxOf(maxC / 3, 1) else 0
         add(top(compactKeys, compactIds, p, end0, cuts, ctx), p.length, maxC - fuzzyRoom)
         val hadExact = out.isNotEmpty()   // 整串正好是词库里的一个词
-        val exactCount = out.size
         if (fi != null && cn != null) {
             add(top(fi.keys, fi.ids, cn.canon, cn.canon + '\u0000', emptyList(), ctx, p), p.length, maxC)
         }
@@ -885,7 +884,8 @@ class PinyinEngine(
         }
         if (sents.isNotEmpty()) {
             val limit = if (hadExact) SENT_WITH_EXACT else SENT_SHOWN
-            var at = if (hadExact) minOf(exactCount, 3) else 0
+            // 整串本来就是词时,整句固定放在第 4 位(0.49.2 起;以前是「精确匹配词的个数」和 3 里较小的,个数一变位置就变);不够 4 个就放最后。整串不是词时整句放最前
+            var at = if (hadExact) minOf(SENT_AT, out.size) else 0
             var shown = 0
             val done = HashSet<String>()
             for (s in sents) {
@@ -1107,6 +1107,7 @@ class PinyinEngine(
         const val NEAR_MARGIN_LEAN = 3.0   // 手指落点确实偏向这个键时的门槛
         const val SENT_SHOWN = 4     // 整句最多放几个到候选里(含模糊音的)
         const val SENT_WITH_EXACT = 2   // 整串本来就是词时,整句最多放几个
+        const val SENT_AT = 3           // 整串本来就是词时,整句放在第几位(从 0 数,3 = 第 4 位)
         const val MIXED_MIN = 4      // 少于这么多字母不查混拼(2、3 个字母的纯声母原来就能查)
         const val MINE_FLOOR = 1L shl 45   // 联想排序键 >= 这个的是我打过的词(见 UserFreq 的分层)
         const val FREQ_WEIGHT = 4.0        // 联想排序里词频(取对数后归一到 0~1)占多少分,搭配分满分约 17
