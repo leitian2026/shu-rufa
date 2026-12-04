@@ -319,6 +319,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         const val EDGE_ALLOW_MS = 800L    // 补弹键盘时放行多久
         const val EDGE_TAP_GAP_MS = 400L  // 列表页搜索框:第一次要求之后隔这么久再来的要求,算用户点的
         const val CLIP_SAVE_DELAY_MS = 2000L   // 新复制/删除之后多久写一次盘(期间的改动合并)
+        const val CLIP_NOTICE_MS = 3000L   // 剪贴板提示在候选栏上停留的时间
         const val MAX_CLIP_CHARS = 50000   // 单条剪贴板最多保存的字数,更长的不收(原来 10000,一份长说明文档就超了,收不进历史、编辑页的粘贴也粘不出来)
         const val MAX_CLIP_TOTAL = 300_000   // 剪贴板历史所有条目加起来最多多少字,超了挤掉最旧的(上锁的不挤)
         const val MAX_COPY_WORDS = 300     // 一次复制最多把多少个不同的英文词记成「选过的词」(防止整篇文章把真正选过的挤掉)
@@ -1334,6 +1335,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             inputRoot?.requestLayout()   // 让系统按新的悬浮状态 / 位置重算「哪里接收触摸」
         }
         keyboardView?.refresh()
+        keyboardView?.refreshMotion()   // 气泡要不要跑动画:每次开始输入重读一次(系统关了动画 / 省电模式就不跑)
         candidateBar?.refresh()
         candidateBar?.setComposing("")
         candidateBar?.setCandidates(emptyList(), animate = false)
@@ -4267,6 +4269,9 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun clipNotice(msg: String) {
         if (diag) AppLog.d("MyIme", "clip rejected: $msg")
+        // 键盘开着:提示显示在候选栏上方那一行,几秒后自己消失,不跨进程;新的直接顶掉旧的
+        if (candidateBar?.showNotice(msg, CLIP_NOTICE_MS) == true) return
+        // 键盘没显示、或那一行放不下时,退回系统 Toast
         clipToast?.cancel()   // 连着几次提示只留最新一条,不排队(排队的提示会在屏幕上挂很久)
         clipToast = android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).also { it.show() }
     }

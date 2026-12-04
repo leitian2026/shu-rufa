@@ -74,6 +74,13 @@ class CandidateBarView(
     private var hintTapLeft = -1f      // 可点范围的左边界,-1 = 现在没画出来,点不了
     private var activeTool = -1
 
+    // 临时提示(剪贴板收不进来之类):画在预览行右边,几秒后自己消失。只有一个定时器,期间不重绘;出现和消失各重绘一次
+    private var notice: String? = null
+    private val noticeEnd = Runnable {
+        notice = null
+        invalidate()
+    }
+
     private var contentAlpha = 0f
     private var targetVisible = false
     private var animator: ValueAnimator? = null
@@ -287,6 +294,21 @@ class CandidateBarView(
         hint = text
         hintFix = f
         invalidate()
+    }
+
+    /**
+     * 在预览行右边显示一条临时提示,ms 毫秒后自己消失;新的直接顶掉旧的。
+     * 返回 false = 没显示(键盘没在屏幕上、或这一行放不下整条),调用方自己想办法(退回 Toast)。
+     */
+    fun showNotice(text: String, ms: Long): Boolean {
+        if (!isShown || width <= 0) return false
+        val left = inset + itemPad * 1.5f + (if (composing.isNotEmpty()) composePaint.measureText(composing) + itemPad else 0f)
+        if (hintPaint.measureText(text) > width - inset - left) return false   // 放不下整条就不显示,免得截掉半句话
+        notice = text
+        removeCallbacks(noticeEnd)
+        postDelayed(noticeEnd, ms)
+        invalidate()
+        return true
     }
 
     /** hlFrom ~ hlTo:预览里要高亮的一段(点中的那一块的拼音),后面带一根光标线;不要高亮传 -1。 */
@@ -513,7 +535,9 @@ class CandidateBarView(
             }
         }
         // 出错 / 状态提示(小字,预览条右边):预览条是空的(词块行已经显示读音)时也要画
-        val h = if (composing.isNotEmpty() || chunkTexts.isNotEmpty()) hint else null
+        val nt = notice
+        val h = if (nt != null) nt else if (composing.isNotEmpty() || chunkTexts.isNotEmpty()) hint else null
+        val isFix = nt == null && hintFix   // 临时提示不是「改正拼音」建议,不可点、不用强调色
         hintTapLeft = -1f
         if (h != null) {
             val left = inset + itemPad * 1.5f + (if (composing.isNotEmpty()) composePaint.measureText(composing) + itemPad else 0f)
@@ -521,9 +545,9 @@ class CandidateBarView(
             if (avail > hintPaint.textSize * 4) {
                 val n = hintPaint.breakText(h, true, avail, null)
                 val shown = if (n < h.length) h.substring(0, n) + "…" else h
-                hintPaint.color = if (hintFix) palette.accent else HINT_RED
+                hintPaint.color = if (nt != null) palette.text else if (isFix) palette.accent else HINT_RED
                 canvas.drawText(shown, width - inset, stripH / 2f + hintBase, hintPaint)
-                if (hintFix) hintTapLeft = width - inset - hintPaint.measureText(shown) - itemPad   // 左边多留一点,好点
+                if (isFix) hintTapLeft = width - inset - hintPaint.measureText(shown) - itemPad   // 左边多留一点,好点
             }
         }
 
@@ -870,6 +894,8 @@ class CandidateBarView(
 
     override fun onDetachedFromWindow() {
         dismissPinPopup()
+        removeCallbacks(noticeEnd)
+        notice = null
         animator?.cancel()
         removeCallbacks(flingRunnable)
         super.onDetachedFromWindow()

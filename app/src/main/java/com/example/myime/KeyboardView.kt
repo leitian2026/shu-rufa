@@ -59,7 +59,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var iconH = 0f
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val letterPaint = centered()
     private val funcPaint = centered()
     private val strokePaint = centered()
@@ -89,7 +88,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var iconStroke = 0f
 
     private val shadowRect = RectF()
-    private val segRect = RectF()
     private val path = Path()
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -114,15 +112,29 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var holdCell = 0f
     private var holdTop = 0f
     private var holdFlip = false                        // 键在右半边:备选条向左展开,第一个备选在最右(贴着键)
-    private val popRect = RectF()
     private val holdRunnable = Runnable { startHold() }
 
     // 长按气泡:按下带单字符备选的键时弹出,时长 = HOLD_MS,正好在长按触发、字符上屏的那一刻结束;
     // 只是画一层,不改 HOLD_MS,所以长按出字的速度和以前完全一样。提前松手(当普通键打)就立刻撤掉。
     // 气泡画在单独的 BubbleView 上(由 MyImeService 建好后设进来),不在本 View 里画:
     // 本 View 每次重绘都要把几十个键整个重新录制一遍,气泡动画的每一帧都录一遍很浪费。
+    // 覆盖层同时负责画长按备选条和按下高亮(都只重绘各自那一小块,不让键盘本身重新录制)。
     var bubbleHost: BubbleView? = null
-    private val holdDirty = android.graphics.Rect()   // 备选条占过的范围(视图坐标,顶排会是负的):只重绘这一小块,并保证擦得干净
+        set(v) {
+            field = v
+            v?.pressHost = pressLabelHost
+        }
+
+    // 覆盖层在高亮上面重画键帽的字时调用:字画在键盘自己的坐标里
+    private val pressLabelHost = object : BubbleView.PressHost {
+        override fun drawPressedLabel(canvas: Canvas, key: Int) {
+            if (key !in keys.indices || key >= rects.size) return
+            val k = keys[key]
+            drawLabel(canvas, k, rects[key], onFaceOf(k))
+        }
+    }
+    private var boxOx = 0f   // 本 View 左上角在覆盖层里的位置(locateInBox 算出)
+    private var boxOy = 0f
 
     init {
         applyMetrics()
@@ -202,6 +214,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         invalidate()
     }
 
+    /** 每次开始输入时调用:让覆盖层重读一次「系统有没有关动画 / 是不是省电模式」。 */
+    fun refreshMotion() {
+        bubbleHost?.refreshMotion()
+    }
+
     // ---------------------------------------------------------------- 布局
 
     fun setLayout(l: Layout, animate: Boolean) {
@@ -216,6 +233,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
         stopRepeat()
         clearHold()
+        bubbleHost?.pressClear()
         layoutVersion++
         layout = l
         keys = l.keys.toTypedArray()
@@ -268,22 +286,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
         hitSlopX = gx / 2f
         hitSlopY = gy / 2f
-    }
-
-    // 普通按键的局部重绘范围:包含键帽阴影和抗锯齿余量,并裁到本 View 内,避免父布局关闭裁剪时留下视图外残影。
-    private fun invalidateKey(i: Int, animated: Boolean = false) {
-        if (i !in rects.indices) {
-            if (animated) postInvalidateOnAnimation() else invalidate()
-            return
-        }
-        val r = rects[i]
-        val left = (r.left - 2f).toInt().coerceAtLeast(0)
-        val top = (r.top - 2f).toInt().coerceAtLeast(0)
-        val right = (r.right + shadowH + 2f).toInt().plus(1).coerceAtMost(width)
-        val bottom = (r.bottom + shadowH + 2f).toInt().plus(1).coerceAtMost(height)
-        if (right <= left || bottom <= top) return
-        if (animated) postInvalidateOnAnimation(left, top, right, bottom)
-        else invalidate(left, top, right, bottom)
+        bubbleHost?.pressClear()   // 键的位置变了:覆盖层里记的高亮位置作废
     }
 
     // ---------------------------------------------------------------- 绘制
@@ -294,8 +297,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
         canvas.drawColor(palette.keyboardBackground)
         canvas.restore()
-        val now = drawingTime
-        var fading = false
         for (i in keys.indices) {
             val k = keys[i]
             val r = rects[i]
@@ -327,50 +328,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             fill.color = face
             canvas.drawRoundRect(r, radius, radius, fill)
 
-            val a = pressAmount(i, now)
-            if (a > 0f) {
-                pressPaint.color = palette.pressTint
-                pressPaint.alpha = (a * palette.pressAlpha).toInt()
-                val m = k.multi
-                if (m != null) {
-                    val seg = r.height() / m.size
-                    segRect.set(r.left, r.top + seg * subIndex[i], r.right, r.top + seg * (subIndex[i] + 1))
-                    canvas.drawRoundRect(segRect, radius, radius, pressPaint)
-                } else {
-                    canvas.drawRoundRect(r, radius, radius, pressPaint)
-                }
-                if (!isDown[i]) fading = true
-            }
             drawLabel(canvas, k, r, onFace)
         }
-        drawHoldPopup(canvas)
-        if (fading) postInvalidateOnAnimation()
     }
 
-    private fun drawHoldPopup(canvas: Canvas) {
-        val opts = holdOptions ?: return
-        val n = opts.size
-        val h = if (holdKey in rects.indices) rects[holdKey].height() else return
-        popRect.set(holdLeft, holdTop + shadowH, holdLeft + holdCell * n, holdTop + h + shadowH)
-        fill.color = palette.functionShadow
-        canvas.drawRoundRect(popRect, radius, radius, fill)
-        popRect.set(holdLeft, holdTop, holdLeft + holdCell * n, holdTop + h)
-        fill.color = palette.functionKey
-        canvas.drawRoundRect(popRect, radius, radius, fill)
-        for (j in 0 until n) {
-            val k = if (holdFlip) n - 1 - j else j
-            val cx = holdLeft + holdCell * (j + 0.5f)
-            if (k == holdSel) {
-                popRect.set(holdLeft + holdCell * j, holdTop, holdLeft + holdCell * (j + 1), holdTop + h)
-                fill.color = palette.accent
-                canvas.drawRoundRect(popRect, radius, radius, fill)
-                letterPaint.color = palette.onAccent
-            } else {
-                letterPaint.color = palette.text
-            }
-            canvas.drawText(opts[k], cx, holdTop + h / 2f + letterBase, letterPaint)
-        }
-    }
+    /** 键帽上的字的颜色。要和 onDraw 里按键类型选的 onFace 一致(覆盖层重画字时用)。 */
+    private fun onFaceOf(k: KeySpec): Int =
+        if (k.value != "back" && (k.primary || k.active)) palette.onAccent else palette.text
 
     /** 撤掉气泡并把它占过的那一块擦掉。 */
     private fun stopBubble() {
@@ -380,36 +344,49 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     /** 在第 i 个键上方弹出气泡。气泡在 BubbleView 的坐标里画,所以先把键帽和本 View 的左右边换算过去。 */
     private fun startBubble(i: Int, text: String) {
         val host = bubbleHost ?: return
-        val box = host.parent as? View ?: return
+        if (!locateInBox(host)) return
+        val ox = boxOx
+        val r = rects[i]
+        host.show(
+            r.left + ox, r.top + boxOy, r.right + ox, r.bottom + boxOy, ox, ox + width,
+            text, palette.accent, palette.onAccent, letterPaint.typeface, HOLD_MS,
+        )
+    }
+
+    /** 算出本 View 左上角在覆盖层(键盘盒子)里的位置,存进 boxOx / boxOy。找不到盒子返回 false。 */
+    private fun locateInBox(host: BubbleView): Boolean {
+        val box = host.parent as? View ?: return false
         var ox = 0f
         var oy = 0f
         var v: View = this
         while (v !== box) {
             ox += v.left - v.scrollX
             oy += v.top - v.scrollY
-            v = v.parent as? View ?: return
+            v = v.parent as? View ?: return false
         }
+        boxOx = ox
+        boxOy = oy
+        return true
+    }
+
+    /** 第 i 个键按下:在覆盖层上盖高亮(多段键只盖按到的那一段)。 */
+    private fun pressShow(i: Int) {
+        val host = bubbleHost ?: return
+        if (i !in rects.indices || i !in keys.indices || !locateInBox(host)) return
         val r = rects[i]
-        host.show(
-            r.left + ox, r.top + oy, r.right + ox, r.bottom + oy, ox, ox + width,
-            text, palette.accent, palette.onAccent, letterPaint.typeface, HOLD_MS,
+        var top = r.top
+        var bottom = r.bottom
+        val m = keys[i].multi
+        if (m != null) {
+            val seg = r.height() / m.size
+            top = r.top + seg * subIndex[i]
+            bottom = top + seg
+        }
+        host.pressOn(
+            i, r.left + boxOx, top + boxOy, r.right + boxOx, bottom + boxOy, boxOx, boxOy,
+            radius, palette.pressTint, palette.pressAlpha,
         )
     }
-
-    /** 备选条的范围(只重绘这一块);还没显示过就整块重绘。 */
-    private fun invalidateHold() {
-        if (holdDirty.isEmpty()) invalidate() else invalidate(holdDirty)
-    }
-
-    /** 备选条收起:把它占过的范围擦干净(顶排的备选条在键盘视图外面,普通 invalidate() 擦不到)。 */
-    private fun eraseHold() {
-        if (holdDirty.isEmpty()) return
-        postInvalidateOnAnimation(holdDirty.left, holdDirty.top, holdDirty.right, holdDirty.bottom)
-        holdDirty.setEmpty()
-    }
-
-    /** 按下时高亮,松手立刻恢复,没有渐隐动画。 */
-    private fun pressAmount(i: Int, now: Long): Float = if (isDown[i]) 1f else 0f
 
     private fun drawLabel(canvas: Canvas, k: KeySpec, r: RectF, color: Int) {
         val cx = r.centerX()
@@ -649,7 +626,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             holdPointer = -1
             val alt = opts[0]
             listener.onKey(KeySpec(alt, ActionType.CHAR, value = alt))
-            invalidate()
             return
         }
         val r = rects[i]
@@ -664,13 +640,15 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         holdLeft = left
         // 顶排的键:备选条直接画到键盘视图外面,盖住上面的候选栏(父布局已关掉裁剪,和长按气泡一样),不盖住按下的键
         holdTop = r.top - r.height() - context.dpf(6f)
-        holdDirty.set(
-            holdLeft.toInt() - 2,
-            holdTop.toInt() - 2,
-            (holdLeft + holdCell * n).toInt() + 3,
-            (holdTop + r.height() + shadowH).toInt() + 3,
-        )
-        invalidate(holdDirty)
+        val host = bubbleHost
+        if (host != null && locateInBox(host)) {
+            host.showHold(
+                opts, holdLeft + boxOx, holdTop + boxOy, holdCell, r.height(), holdFlip,
+                radius, shadowH, letterBase,
+                palette.functionShadow, palette.functionKey, palette.accent, palette.onAccent, palette.text,
+                letterPaint.typeface, letterPaint.textSize,
+            )
+        }
     }
 
     private fun moveHold(x: Float) {
@@ -678,7 +656,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (kotlin.math.abs(x - holdDownX) < context.dpf(6f)) {
             if (holdSel != 0) {
                 holdSel = 0
-                invalidateHold()
+                bubbleHost?.setHoldSel(0)
             }
             return
         }
@@ -688,7 +666,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (k != holdSel) {
             holdSel = k
             Haptics.tap(this@KeyboardView, HapticFeedbackConstants.CLOCK_TICK)
-            invalidateHold()
+            bubbleHost?.setHoldSel(k)
         }
     }
 
@@ -700,7 +678,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         holdOptions = null
         holdSel = 0
         stopBubble()
-        eraseHold()
+        bubbleHost?.hideHold()
     }
 
     private fun pointerDown(id: Int, x: Float, y: Float) {
@@ -720,7 +698,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             val only = holdOpts.singleOrNull()
             if (only != null) startBubble(i, only)
             uiHandler.postDelayed(holdRunnable, HOLD_MS)
-            invalidate()
+            pressShow(i)
             return
         }
         val multi = spec.multi
@@ -739,7 +717,9 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         // onKey 可能触发 setLayout 把按压状态清空;这时手指已不在跟踪里,抬起时收不到停止信号,
         // 连删会停不下来(把打的字全删光),所以只在仍被跟踪时才启动连发
         if (spec.repeatable && pointerKey.get(id, -1) >= 0) startRepeat(spec, id)
-        if (layoutVersion == beforeLayout) invalidateKey(i) else invalidate()
+        if (layoutVersion != beforeLayout) invalidate()
+        // 布局没换、或换了但形状没变(按压状态保留)时,键仍按着:在覆盖层上盖高亮
+        if (i < isDown.size && isDown[i]) pressShow(i)
     }
 
     private fun pointerUp(id: Int) {
@@ -762,7 +742,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             holdKey = -1
             holdPointer = -1
             holdSel = 0
-            eraseHold()
+            bubbleHost?.hideHold()
         }
         val i = pointerKey.get(id, -1)
         if (i < 0) {
@@ -774,16 +754,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             isDown[i] = false
             releasedAt[i] = SystemClock.uptimeMillis()
         }
+        bubbleHost?.pressOff(i)   // 高亮在覆盖层上撤掉,键盘本身不用重画
         if (repeatPointer == id) stopRepeat()
-        if (pend != null) {
-            // 长按备选路径保留原来的整块重绘。
-            postInvalidateOnAnimation()
-            fire?.let { listener.onKey(it) }   // 放最后:onKey 可能触发 setLayout
-        } else {
-            val beforeLayout = layoutVersion
-            fire?.let { listener.onKey(it) }   // 松手状态先更新;onKey 可能切换布局
-            if (layoutVersion == beforeLayout) invalidateKey(i, animated = true) else postInvalidateOnAnimation()
-        }
+        val beforeLayout = layoutVersion
+        fire?.let { listener.onKey(it) }   // 放最后:onKey 可能触发 setLayout
+        if (layoutVersion != beforeLayout) postInvalidateOnAnimation()
     }
 
     private fun releaseAll() {
@@ -797,7 +772,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
         pointerKey.clear()
         stopRepeat()
-        postInvalidateOnAnimation()
+        bubbleHost?.pressClear()   // 键盘本身画的内容没变,不用重画
     }
 
     private fun startRepeat(spec: KeySpec, pointerId: Int) {
@@ -816,6 +791,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     override fun onDetachedFromWindow() {
         stopRepeat()
         clearHold()
+        bubbleHost?.pressClear()
         super.onDetachedFromWindow()
     }
 
