@@ -247,7 +247,7 @@ class PinyinEngine(
      */
     @Volatile var leanHint: LeanHint? = null
 
-    /** 相邻键整句容错(37,见 [nearAlternatives])开关,设置页里可关。默认开。 */
+    /** 相邻键整句容错(37,见 [nearFix])开关,设置页里可关。默认开。 */
     @Volatile var nearKeyOn: Boolean = true
 
     // 相邻键整句容错的计数(只在内存里,调试日志开着时由服务打印):停下来后试了几次 / 打了几次分 / 采用了几次 / 其中手指偏向印证的几次
@@ -730,34 +730,37 @@ class PinyinEngine(
     }
 
     /**
-     * 相邻键整句容错(0.49.0,37):输入本身是合法拼音(nuhao),但某个字母很可能是按到了相邻的键(i 按成 u)。
+     * 相邻键整句容错(0.49.0,37;0.49.1 起只给提示,不动候选):输入本身是合法拼音(nuhao),但某个字母很可能是按到了相邻的键(i 按成 u)。
      * 键盘服务在输入停下来约 0.35 秒以后调用一次(不是每次按键都算,所以平时不增加功耗):
      * 把一个字母换成相邻键、换完仍能切成完整音节的写法逐个打分(词库里的整词或整句,和原写法同一把尺子),
-     * 高出门槛才采用。返回 0 或 1 个候选,调用者放在第二位(不抢第一位,所以整句切块行不受影响)。
+     * 高出门槛才采用。采用了就记进 [typoFix],预览行最左边出现「是不是 nihao」,点一下才换;**不往候选列表里加任何东西,
+     * 所以候选的先后、位置都不会因为它变**(以前是插在第二位,后面的候选会往后挪一格,看起来像在跳)。
+     * 返回有没有采用(有就让键盘刷新一次提示)。
      * 不做的情况:关着、省电模式、有分词符或非字母、少于 5 个或多于 20 个字母、最后一个音节还没打完(还在打字)、原写法没法打分。
-     * 手指落点偏向(leanHint)印证的写法门槛更低,并给预览行的「是不是 xxx」提示。
+     * 手指落点偏向(leanHint)印证的写法门槛更低。
      */
-    fun nearAlternatives(code: String): List<Candidate> {
-        if (!nearKeyOn || lowPower) return emptyList()
+    fun nearFix(code: String): Boolean {
+        if (!nearKeyOn || lowPower) return false
         val p = code.lowercase()
-        if (p.length < NEAR_MIN || p.length > NEAR_MAX) return emptyList()
-        for (ch in p) if (ch !in 'a'..'z') return emptyList()
-        if (Syllabary.segment(p) == null) return emptyList()   // 最后一个音节没打完,还在打字:先不试
+        if (p.length < NEAR_MIN || p.length > NEAR_MAX) return false
+        for (ch in p) if (ch !in 'a'..'z') return false
+        if (Syllabary.segment(p) == null) return false   // 最后一个音节没打完,还在打字:先不试
         val ctx = chain?.ctxRow(prev2, prev)
         val lu = user?.takeIf { it.hasLearned() }
         val uw = words?.snapshot()
         sentence.setGram(gramPack)
         val lh = leanHint
         val leans = if (lh != null && lh.fits(p)) lh.leans else null
-        val memo = HashMap<String, Pair<Double, String>?>()
-        fun best(v: String): Pair<Double, String>? {
-            if (memo.containsKey(v)) return memo[v]
-            var b: Pair<Double, String>? = null
+        val memo = HashMap<String, Double>()
+        fun best(v: String): Double {
+            val old = memo[v]
+            if (old != null) return old
+            var b = Double.NaN
             val ids = top(compactKeys, compactIds, v, v + '\u0000', emptyList(), ctx, v)
-            if (ids.isNotEmpty()) b = Pair(sentence.exactScore(ids[0], lu, ctx), texts[ids[0]])
+            if (ids.isNotEmpty()) b = sentence.exactScore(ids[0], lu, ctx)
             if (v.length >= SENTENCE_MIN && !cancelled()) {
                 val s = sentence.decodeTop(v, null, lu, ctx, 1, uw, chain).firstOrNull()
-                if (s != null && s.letters == v.length && (b == null || s.score > b.first)) b = Pair(s.score, s.text)
+                if (s != null && s.letters == v.length && (b.isNaN() || s.score > b)) b = s.score
             }
             memo[v] = b
             return b
@@ -766,7 +769,7 @@ class PinyinEngine(
         val scorer = object : NearKeyFix.Scorer {
             override fun score(variant: String): Double {
                 nearScored++
-                return best(variant)?.first ?: Double.NaN
+                return best(variant)
             }
 
             // 粗分:只查词库里有没有这个整词(一次二分,不解码整句),给写法排先后用
@@ -778,15 +781,11 @@ class PinyinEngine(
         val pick = NearKeyFix.choose(
             p, leans, scorer, NEAR_TRIES, NEAR_MARGIN, NEAR_MARGIN_LEAN,
             { cancelled() },
-        ) ?: return emptyList()
-        val text = best(pick.variant)?.second ?: return emptyList()
-        // 候选文字不能和原写法的第一候选一样(调用者去重,这里只管给)
+        ) ?: return false
         nearHits++
-        if (pick.leaned) {
-            nearLeanHits++
-            typoFix = Pair(p, pick.variant)   // 预览行给「是不是 xxx」:手指确实偏向了那个键才提示
-        }
-        return listOf(Candidate(text, p.length))
+        if (pick.leaned) nearLeanHits++
+        typoFix = Pair(p, pick.variant)   // 预览行给「是不是 xxx」;点了才换,不动候选
+        return true
     }
 
     private fun queryRaw(raw: String): List<Candidate> {

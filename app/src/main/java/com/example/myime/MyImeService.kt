@@ -363,10 +363,9 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         return LeanHint(code.lowercase(), leanBuf.substring(0, n))
     }
 
-    // 相邻键整句改正(37):输入停下来以后试一次,结果插在候选第二位
+    // 相邻键整句改正(37):输入停下来以后试一次,有把握的只在预览行左边给「是不是 xxx」,不动候选
     private var nearRun: Runnable? = null
-    private var lastRaw: List<Candidate> = emptyList()   // 最近一次查询的原始结果(合并相邻键候选时用)
-    private var lastRawKey: String = ""
+    private var lastNearKey: String = ""   // 最近一次安排「停下来后改正」时的输入串(对不上就不用)
     private var nearKeyWanted = true
 
     // 组合文本(拼音):已经选好的词先攒在这里,不进目标输入框,只在预览条里和剩下的拼音一起显示;
@@ -2693,8 +2692,6 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             main.post {
                 if (gen == queryGen) {
                     pendingTail = tailInfo
-                    lastRaw = result
-                    lastRawKey = key
                     applyCandidates(key, result)
                     if (nearOk) scheduleNear(gen, code, key)
                 }
@@ -2704,52 +2701,31 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
 
     /** 输入停下来 NEAR_IDLE_MS 以后试一次相邻键整句改正;期间又有新输入(queryGen 变了)就作废。 */
     private fun scheduleNear(gen: Int, code: String, key: String) {
+        lastNearKey = key
         val r = Runnable { runNear(gen, code, key) }
         nearRun = r
         main.postDelayed(r, NEAR_IDLE_MS)
     }
 
     private fun runNear(gen: Int, code: String, key: String) {
-        if (gen != queryGen || mode != Mode.PINYIN || composing.toString() != code || lastRawKey != key) return
+        if (gen != queryGen || mode != Mode.PINYIN || composing.toString() != code || lastNearKey != key) return
         val pe = pinyinEngine as? PinyinEngine ?: return
-        val trad = tradReady
-        val tradNow = tradOn
         worker.execute {
             if (gen != queryGen) return@execute
-            val extra: List<Candidate> = try {
+            val adopted = try {
                 pe.stale = { gen != queryGen }
-                val e = pe.nearAlternatives(code)
-                if (trad && e.isNotEmpty()) {
-                    TradConv.convert(e, tradNow)   // 和普通查询一样,在后台线程先算好(有缓存),主线程再用时是命中
-                    GlyphFilter.filter(e)
-                }
-                e
+                pe.nearFix(code)
             } catch (t: Throwable) {
-                emptyList()
+                false
             }
             pe.clearStale()
             if (diag) AppLog.d("MyIme", pe.nearStats())
-            if (extra.isEmpty()) return@execute
+            if (!adopted) return@execute
+            // 只刷新左边的「是不是 xxx」提示,候选列表一个字都不动
             main.post {
-                if (gen == queryGen && lastRawKey == key && composing.toString() == code) mergeNear(key, extra)
+                if (gen == queryGen && lastNearKey == key && composing.toString() == code) pushFixChip()
             }
         }
-    }
-
-    /** 把相邻键改正的候选放在第二位(第一位和整句切块行不动),重新显示。已有的同一句不重复放。 */
-    private fun mergeNear(key: String, extra: List<Candidate>) {
-        val base = lastRaw
-        if (base.isEmpty()) return
-        val seen = HashSet<String>()
-        for (c in base) seen.add(c.text)
-        val add = ArrayList<Candidate>(1)
-        for (c in extra) if (seen.add(c.text)) add.add(c)
-        if (add.isEmpty()) return
-        val merged = ArrayList<Candidate>(base.size + add.size)
-        merged.addAll(base)
-        merged.addAll(1, add)
-        lastRaw = merged
-        applyCandidates(key, merged)
     }
 
     private fun applyCandidates(code: String, list0: List<Candidate>) {

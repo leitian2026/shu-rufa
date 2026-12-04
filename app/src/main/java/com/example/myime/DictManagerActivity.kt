@@ -163,7 +163,7 @@ class DictManagerActivity : Activity() {
         )
         learn.addView(rowDivider())
         learn.addView(
-            switchRow("拼音:停下来后试相邻键整句改正", DictConfig.nearKey(this), "输入停约 0.35 秒后试一次,有把握的放在候选第二位") { v ->
+            switchRow("拼音:停下来后试相邻键整句改正", DictConfig.nearKey(this), "输入停约 0.35 秒后试一次,有把握的只在左边给「是不是 xxx」,不动候选") { v ->
                 DictConfig.setNearKey(this, v)
             },
         )
