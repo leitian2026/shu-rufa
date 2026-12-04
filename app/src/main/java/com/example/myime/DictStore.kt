@@ -176,6 +176,25 @@ object DictConfig {
         p(ctx).edit().putBoolean("auto_correct", v).apply()
     }
 
+    /** 拼音 / 英文:个人触点偏移校正(学你按键习惯的偏移,把落点往回挪一点)。默认开;只存在本机。 */
+    fun touchBias(ctx: Context): Boolean = p(ctx).getBoolean("touch_bias", true)
+
+    fun setTouchBias(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("touch_bias", v).apply()
+    }
+
+    /** 清掉学到的触点偏移(键盘下次出现时重新读,从零开始学)。文件名和 KeyboardView 里的一致。 */
+    fun resetTouchBias(ctx: Context) {
+        ctx.getSharedPreferences("touchbias", Context.MODE_PRIVATE).edit().remove("v").apply()
+    }
+
+    /** 拼音:输入停下来后,试一次「把某个字母换成相邻键」的整句改正,有把握的在候选第二位多给一个。默认开。 */
+    fun nearKey(ctx: Context): Boolean = p(ctx).getBoolean("near_key", true)
+
+    fun setNearKey(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("near_key", v).apply()
+    }
+
     fun setMeta(ctx: Context, pack: String, count: Int) {
         p(ctx).edit().putInt("meta_${pack}_count", count)
             .putLong("meta_${pack}_time", System.currentTimeMillis()).apply()

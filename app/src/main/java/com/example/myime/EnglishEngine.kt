@@ -48,6 +48,13 @@ class EnglishEngine(
     private val staleLocal = ThreadLocal<() -> Boolean>()
     private val NOT_STALE: () -> Boolean = { false }
 
+    /**
+     * 手指落点提示(0.49.0):每个字母键手指偏向哪个相邻键。只在提示对应的输入串正好等于这次查的串时才用(见 LeanHint.fits),
+     * 对不上就当没有;不可变对象,后台线程读到旧的也只是被忽略。键盘服务在每次查询前设置。
+     */
+    @Volatile
+    var leanHint: LeanHint? = null
+
     /** 后台查询做完了:清掉这个线程上的过期函数。 */
     fun clearStale() {
         staleLocal.remove()
@@ -148,19 +155,76 @@ class EnglishEngine(
         // 2. 纠错:不是词,而且补不出几个词的时候
         if (n >= 2 && !isKnown(lower) && completions < 3) {
             if (stale()) return out
-            val fixes = corrections(lower, context) ?: return out
+            val found = corrections(lower, context) ?: return out
+            val fixes = found.list
             val fixOrder = if (pk != null) {
                 val win = pk.recent(lower)
                 fixes.sortedByDescending { UserFreq.rank(pk, lower, it.first, win, 0L) }   // 以前打成这样、点过的改正排前面(同分保持原顺序)
             } else {
                 fixes
             }
+            // 有把握才允许空格自动改正:最好的一个只差一个字母、而且明显比第二名好;或者我以前打成这样时选过它
+            val topWord = if (fixes.isNotEmpty()) fixes[0].first else null
+            val clear = found.dist1 && (fixes.size == 1 || fixes[0].second - fixes[1].second >= AUTO_MARGIN)
             for (p in fixOrder) {
                 if (!seen.add(p.first)) continue
-                out.add(Candidate(applyCase(typed, displayOf(p.first)), n, 1))
+                val mine = pk != null && UserFreq.rank(pk, lower, p.first, pk.recent(lower), 0L) != 0L
+                out.add(Candidate(applyCase(typed, displayOf(p.first)), n, 1, null, mine || (clear && p.first == topWord)))
             }
+        } else if (context != null && n in 3..12 && succList != null && !stale()) {
+            // 0.49.0:打成了另一个真词(from 打成 form):整词本身没错,没法按「不在词表里」发现。
+            // 只在上一个词后面常接的词里找:这个词在上文后面没见过、而上文后面常接的某个词和它只差「相邻两个字母互换」或「按到相邻的键」,
+            // 就多给一个候选(最多 1 个、放在补全后面)。只放候选,不会自动改(自动改正只认「不在词表里」的词)
+            val like = lookalike(lower, succList, u, context)
+            if (like != null && seen.add(like)) out.add(Candidate(applyCase(typed, displayOf(like)), n, 1))
         }
         return out
+    }
+
+    /**
+     * 上文后面常接的词里,和 typed 只差一处(相邻两个字母互换 / 同一位置按到相邻的键)的那个;没有返回 null。
+     * 条件:typed 是词表里的真词,但在上文后面没出现过(词库的联想表和我自己的习惯里都没有)。
+     * 计算量:只扫上文的联想表(几十个词),每个词比较一次字符,没有分配。
+     */
+    private fun lookalike(typed: String, succList: Array<String>, u: UserEnglish?, context: String): String? {
+        if (!isKnown(typed)) return null
+        for (i in succList.indices) if (succList[i] == typed) return null   // 上文后面本来就常接它
+        if (u != null && u.bigramScore(context, typed) > 0) return null     // 我自己也常这么接
+        val len = typed.length
+        val lh = leanHint
+        val leans = if (lh != null && lh.fits(typed)) lh.leans else null
+        var best: String? = null
+        var bestScore = -1
+        for (i in succList.indices) {
+            val w = succList[i]
+            if (w.length != len || w == typed) continue
+            var diff = -1
+            var count = 0
+            for (k in 0 until len) {
+                if (w[k] != typed[k]) {
+                    if (count == 0) diff = k
+                    count++
+                    if (count > 2) break
+                }
+            }
+            if (count == 0 || count > 2) continue
+            var score = -1
+            if (count == 1) {
+                if (adjacent(typed[diff], w[diff])) {
+                    // 手指确实偏向了这个键:更像是按错了;落在键中间的(leans 里是空格)不太可能按错
+                    score = if (leans != null && leans[diff] == w[diff]) 3 else if (leans != null && leans[diff] == ' ') 1 else 2
+                }
+            } else if (count == 2 && diff + 1 < len && w[diff] == typed[diff + 1] && w[diff + 1] == typed[diff]) {
+                score = 2   // 相邻两个字母互换
+            }
+            if (score < 0) continue
+            // succList 越靠前越常见:同样的把握,靠前的优先
+            if (score > bestScore) {
+                bestScore = score
+                best = w
+            }
+        }
+        return best
     }
 
     /**
@@ -216,9 +280,14 @@ class EnglishEngine(
 
     // ------------------------------------------------------------ 纠错
 
-    private fun corrections(w: String, context: String?): List<Pair<String, Int>>? {
+    /** 纠错的结果:list 按分数从高到低(最多 3 个);dist1 = 是靠「差一个字母」找到的(不是差两个字母扫出来的)。 */
+    private class Fixes(val list: List<Pair<String, Int>>, val dist1: Boolean)
+
+    private fun corrections(w: String, context: String?): Fixes? {
         val best = HashMap<String, Int>()
         val first = w[0]
+        val lh = leanHint
+        val leans = if (lh != null && lh.fits(w)) lh.leans else null
 
         fun consider(cand: String, penalty: Int, bonus: Int) {
             if (cand.isEmpty() || cand == w) return
@@ -229,7 +298,8 @@ class EnglishEngine(
             if (old == null || s > old) best[cand] = s
         }
 
-        forEachEdit(w) { cand, penalty, bonus -> consider(cand, penalty, bonus) }
+        forEachEdit(w, leans) { cand, penalty, bonus -> consider(cand, penalty, bonus) }
+        val dist1 = best.isNotEmpty()
 
         // 差两个字母:不生成字符串,直接在"同一首字母、长度相差不超过 2"的词里算编辑距离(不产生临时对象)
         if (best.isEmpty() && w.length in 4..12) {
@@ -244,10 +314,13 @@ class EnglishEngine(
                 if (withinTwo(w, k, rows)) consider(k, 700, 0)
             }
         }
-        return best.entries
-            .sortedByDescending { it.value + userBoost(it.key, context) }
-            .take(3)
-            .map { Pair(it.key, it.value) }
+        return Fixes(
+            best.entries
+                .sortedByDescending { it.value + userBoost(it.key, context) }
+                .take(3)
+                .map { Pair(it.key, it.value) },
+            dist1,
+        )
     }
 
     /** a 和 b 的编辑距离(含相邻互换)是否 <= 2。rows 是 3 行复用的数组,每行长度至少是 b.length + 1。 */
@@ -279,7 +352,7 @@ class EnglishEngine(
     }
 
     /** 和 w 差一个字母的所有写法。f(新写法, 扣分, 加分)。 */
-    private inline fun forEachEdit(w: String, f: (String, Int, Int) -> Unit) {
+    private inline fun forEachEdit(w: String, leans: String?, f: (String, Int, Int) -> Unit) {
         val len = w.length
         // 多打了一个字母
         for (i in 0 until len) f(w.substring(0, i) + w.substring(i + 1), 30, 0)
@@ -288,12 +361,24 @@ class EnglishEngine(
             if (w[i] == w[i + 1]) continue
             f(w.substring(0, i) + w[i + 1] + w[i] + w.substring(i + 2), 0, 250)
         }
-        // 打错了一个字母(相邻键加分)
+        // 打错了一个字母(相邻键加分)。有手指落点提示时:手指偏向的那个键加得更多;落在键中间的位置,相邻键加得少
         for (i in 0 until len) {
             val orig = w[i]
+            val lean = if (leans != null && i < leans.length) leans[i] else '\u0000'
             for (c in ALPHA) {
                 if (c == orig) continue
-                f(w.substring(0, i) + c + w.substring(i + 1), 100, if (adjacent(orig, c)) 200 else 0)
+                val bonus = if (!adjacent(orig, c)) {
+                    0
+                } else if (lean == '\u0000') {
+                    200
+                } else if (lean == c) {
+                    450
+                } else if (lean == ' ') {
+                    100
+                } else {
+                    120
+                }
+                f(w.substring(0, i) + c + w.substring(i + 1), 100, bonus)
             }
         }
         // 少打了一个字母
@@ -303,6 +388,7 @@ class EnglishEngine(
     }
 
     private companion object {
+        const val AUTO_MARGIN = 300   // 空格自动改正:最好的改正要比第二名高出这么多分(词频同一把尺子)才算有把握
         const val POOL = 40
         const val MAX_COMPLETIONS = 12
         const val USER_WORD_BASE = 1200

@@ -42,6 +42,85 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var releasedAt = LongArray(0)
     private var subIndex = IntArray(0)
     private val pointerKey = SparseIntArray()
+
+    // 个人触点偏移(36)和手指落点提示(35)
+    private val bias = TouchBias()
+    private var biasOn = true
+    private val biasPrefs = context.getSharedPreferences(BIAS_PREFS, Context.MODE_PRIVATE)
+    private val leanOfPointer = SparseIntArray()   // 指针 id -> 按下时手指偏向的相邻字母(没有偏向是空格)
+
+    /**
+     * 刚按下的那个字母键,手指偏向的相邻字母(小写 a-z);没有偏向或不是字母键是空格。
+     * 只在 listener.onKey 同步调用期间有值(服务在 onKey 里读),调用一返回就清回空格。
+     */
+    var lastLean: Char = ' '
+        private set
+
+    init {
+        bias.decode(biasPrefs.getString(BIAS_KEY, null))
+    }
+
+    /** 开 / 关个人触点偏移(设置页里的开关,服务在每次弹出键盘时设置)。关着时不挪落点、也不学。 */
+    fun setTouchBiasOn(on: Boolean) {
+        biasOn = on
+    }
+
+    /** 把学到的偏移存起来(只在有新东西时;键盘收起 / 视图卸下时调)。 */
+    private fun saveBias() {
+        if (!bias.dirty()) return
+        biasPrefs.edit().putString(BIAS_KEY, bias.encode()).apply()
+        bias.clearDirty()
+    }
+
+    /** 从存盘里重新读(设置页清除之后、键盘重新出现时用)。 */
+    private fun reloadBias() {
+        bias.decode(biasPrefs.getString(BIAS_KEY, null))
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) reloadBias() else saveBias()
+    }
+
+    private fun isLetterKey(i: Int): Boolean {
+        if (i < 0 || i >= keys.size) return false
+        val k = keys[i]
+        if (k.type != ActionType.CHAR || k.multi != null || k.value.length != 1) return false
+        val c = k.value[0]
+        return c in 'a'..'z' || c in 'A'..'Z'
+    }
+
+    /**
+     * 手指落在第 i 个字母键的 (px, py) 处:偏向哪个相邻字母键。落在键中间、或那一侧没有字母键时返回空格。
+     * 只在按键时做一次,多找一个键(最多几十个矩形比较)。
+     */
+    private fun leanOf(i: Int, px: Float, py: Float): Char {
+        val r = rects[i]
+        val w = r.width()
+        val h = r.height()
+        if (w <= 0f || h <= 0f) return ' '
+        val dir = TouchBias.leanOf((px - r.centerX()) / w, (py - r.centerY()) / h, LEAN_THRESHOLD)
+        val j = when (dir) {
+            TouchBias.LEAN_LEFT -> hit(r.centerX() - w, r.centerY())
+            TouchBias.LEAN_RIGHT -> hit(r.centerX() + w, r.centerY())
+            TouchBias.LEAN_UP -> hit(r.centerX(), r.centerY() - h)
+            TouchBias.LEAN_DOWN -> hit(r.centerX(), r.centerY() + h)
+            else -> -1
+        }
+        if (j < 0 || j == i || !isLetterKey(j)) return ' '
+        val c = keys[j].value[0].lowercaseChar()
+        return if (c in 'a'..'z') c else ' '
+    }
+
+    /** 同步调用 onKey,期间 lastLean 是这一下的落点偏向。 */
+    private fun fireKey(spec: KeySpec, lean: Char) {
+        lastLean = lean
+        try {
+            listener.onKey(spec)
+        } finally {
+            lastLean = ' '
+        }
+    }
     // 键布局或外观数据变化时递增,用于判断 onKey 是否触发了需要整块重画的变化。
     private var layoutVersion = 0L
 
@@ -609,7 +688,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         for (j in 0 until holdPending.size()) list.add(holdPending.valueAt(j))
         holdPending.clear()
         holdPointer = -1
-        for (sp in list) listener.onKey(sp)
+        for (sp in list) fireKey(sp, ' ')
     }
 
     private fun startHold() {
@@ -682,9 +761,37 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     }
 
     private fun pointerDown(id: Int, x: Float, y: Float) {
-        val i = hit(x, y)
-        if (i < 0) return
+        val i0 = hit(x, y)
+        if (i0 < 0) return
+        var i = i0
+        var lean = ' '
+        if (isLetterKey(i0)) {
+            var px = x
+            var py = y
+            val zone = TouchBias.zoneOf(x, width.toFloat())
+            if (biasOn) {
+                // 个人触点偏移:把落点往回挪一点再判断是哪个键;只有挪完仍是字母键才采用
+                val r0 = rects[i0]
+                val sx = bias.shiftX(zone, r0.width())
+                val sy = bias.shiftY(zone, r0.height())
+                if (sx != 0f || sy != 0f) {
+                    val j = hit(x + sx, y + sy)
+                    if (j >= 0 && isLetterKey(j)) {
+                        i = j
+                        px = x + sx
+                        py = y + sy
+                    }
+                }
+                // 没有争议的按键(挪不挪都是同一个键)才拿来学
+                if (i == i0) {
+                    val r = rects[i0]
+                    bias.learn(zone, (x - r.centerX()) / r.width(), (y - r.centerY()) / r.height())
+                }
+            }
+            lean = leanOf(i, px, py)
+        }
         flushPendingHold()
+        leanOfPointer.put(id, lean.code)
         var spec = keys[i]
         val holdOpts = spec.hold
         if (holdOpts != null && spec.multi == null) {
@@ -713,7 +820,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         pointerKey.put(id, i)
         Haptics.tap(this@KeyboardView, HapticFeedbackConstants.KEYBOARD_TAP)
         val beforeLayout = layoutVersion
-        listener.onKey(spec) // 可能触发 setLayout,会重置上面的状态
+        fireKey(spec, lean) // 可能触发 setLayout,会重置上面的状态
         // onKey 可能触发 setLayout 把按压状态清空;这时手指已不在跟踪里,抬起时收不到停止信号,
         // 连删会停不下来(把打的字全删光),所以只在仍被跟踪时才启动连发
         if (spec.repeatable && pointerKey.get(id, -1) >= 0) startRepeat(spec, id)
@@ -744,9 +851,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             holdSel = 0
             bubbleHost?.hideHold()
         }
+        val leanUp = leanOfPointer.get(id, ' '.code).toChar()
+        leanOfPointer.delete(id)
         val i = pointerKey.get(id, -1)
         if (i < 0) {
-            fire?.let { listener.onKey(it) }
+            fire?.let { fireKey(it, leanUp) }
             return
         }
         pointerKey.delete(id)
@@ -757,7 +866,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         bubbleHost?.pressOff(i)   // 高亮在覆盖层上撤掉,键盘本身不用重画
         if (repeatPointer == id) stopRepeat()
         val beforeLayout = layoutVersion
-        fire?.let { listener.onKey(it) }   // 放最后:onKey 可能触发 setLayout
+        fire?.let { fireKey(it, leanUp) }   // 放最后:onKey 可能触发 setLayout
         if (layoutVersion != beforeLayout) postInvalidateOnAnimation()
     }
 
@@ -771,6 +880,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             }
         }
         pointerKey.clear()
+        leanOfPointer.clear()
         stopRepeat()
         bubbleHost?.pressClear()   // 键盘本身画的内容没变,不用重画
     }
@@ -789,6 +899,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     }
 
     override fun onDetachedFromWindow() {
+        saveBias()
         stopRepeat()
         clearHold()
         bubbleHost?.pressClear()
@@ -799,5 +910,8 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         const val REPEAT_DELAY_MS = 420L
         const val REPEAT_INTERVAL_MS = 55L
         const val HOLD_MS = 330L
+        const val LEAN_THRESHOLD = 0.3f       // 落点偏离键中心超过键宽 / 键高的 30%(靠近边缘)才算偏向那一侧的相邻键
+        const val BIAS_PREFS = "touchbias"    // 个人触点偏移存在这个文件里(只在本机,不进备份、不同步:每台手机、每个人手不一样)
+        const val BIAS_KEY = "v"
     }
 }

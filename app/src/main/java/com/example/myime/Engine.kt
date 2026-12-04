@@ -7,7 +7,11 @@ import android.content.Context
  * show:候选栏上显示的字(null = 显示 text)。接着改过的块往后打字时,后面的候选只显示尾巴那个字 / 词,选中仍然上屏整句 text。
  * kind:只有英文用到。0 = 原样输入或补全,1 = 纠错,2 = 联想(下一个词),3 = 跟在中文候选词后面的表情(拼音/笔画用)。
  */
-class Candidate(val text: String, val consumed: Int, val kind: Int = 0, val show: String? = null)
+/**
+ * sure:只给英文纠错(kind 1)用——这个改正有把握(只差一个字母,而且明显比第二名好,或者我以前选过它),空格自动改正才会用它;
+ * 没把握的只放在候选里,不自动替换。
+ */
+class Candidate(val text: String, val consumed: Int, val kind: Int = 0, val show: String? = null, val sure: Boolean = false)
 
 interface Engine {
     fun query(code: String): List<Candidate>
@@ -236,6 +240,26 @@ class PinyinEngine(
 
     /** 拼错容错最近一次真的改对了:(用户打的输入, 改正后的拼音)。键盘用它在预览行给「是不是 xxx」;只有对得上当前输入才用。 */
     @Volatile var typoFix: Pair<String, String>? = null
+
+    /**
+     * 手指落点提示(0.49.0):每个字母键手指偏向哪个相邻键。只在提示对应的输入串正好等于这次查的串时才用(见 LeanHint.fits),
+     * 对不上就当没有。键盘服务在每次查询前设置。
+     */
+    @Volatile var leanHint: LeanHint? = null
+
+    /** 相邻键整句容错(37,见 [nearAlternatives])开关,设置页里可关。默认开。 */
+    @Volatile var nearKeyOn: Boolean = true
+
+    // 相邻键整句容错的计数(只在内存里,调试日志开着时由服务打印):停下来后试了几次 / 打了几次分 / 采用了几次 / 其中手指偏向印证的几次
+    @Volatile private var nearRuns = 0
+    @Volatile private var nearScored = 0
+    @Volatile private var nearHits = 0
+    @Volatile private var nearLeanHits = 0
+
+    /** 相邻键整句容错最少要多少个字母(服务据此决定要不要安排「停下来后再试」)。 */
+    val nearMin: Int get() = NEAR_MIN
+
+    fun nearStats(): String = "相邻键整句 试${nearRuns}次 打分${nearScored}次 采用${nearHits}次(偏向印证${nearLeanHits}次)"
 
     /**
      * 拼音每次最多给几个词候选(整句、联想、表情不算在内),默认 30。由键盘服务按设置页的「候选数量」设置;
@@ -705,6 +729,66 @@ class PinyinEngine(
         return out
     }
 
+    /**
+     * 相邻键整句容错(0.49.0,37):输入本身是合法拼音(nuhao),但某个字母很可能是按到了相邻的键(i 按成 u)。
+     * 键盘服务在输入停下来约 0.35 秒以后调用一次(不是每次按键都算,所以平时不增加功耗):
+     * 把一个字母换成相邻键、换完仍能切成完整音节的写法逐个打分(词库里的整词或整句,和原写法同一把尺子),
+     * 高出门槛才采用。返回 0 或 1 个候选,调用者放在第二位(不抢第一位,所以整句切块行不受影响)。
+     * 不做的情况:关着、省电模式、有分词符或非字母、少于 5 个或多于 20 个字母、最后一个音节还没打完(还在打字)、原写法没法打分。
+     * 手指落点偏向(leanHint)印证的写法门槛更低,并给预览行的「是不是 xxx」提示。
+     */
+    fun nearAlternatives(code: String): List<Candidate> {
+        if (!nearKeyOn || lowPower) return emptyList()
+        val p = code.lowercase()
+        if (p.length < NEAR_MIN || p.length > NEAR_MAX) return emptyList()
+        for (ch in p) if (ch !in 'a'..'z') return emptyList()
+        if (Syllabary.segment(p) == null) return emptyList()   // 最后一个音节没打完,还在打字:先不试
+        val ctx = chain?.ctxRow(prev2, prev)
+        val lu = user?.takeIf { it.hasLearned() }
+        val uw = words?.snapshot()
+        sentence.setGram(gramPack)
+        val lh = leanHint
+        val leans = if (lh != null && lh.fits(p)) lh.leans else null
+        val memo = HashMap<String, Pair<Double, String>?>()
+        fun best(v: String): Pair<Double, String>? {
+            if (memo.containsKey(v)) return memo[v]
+            var b: Pair<Double, String>? = null
+            val ids = top(compactKeys, compactIds, v, v + '\u0000', emptyList(), ctx, v)
+            if (ids.isNotEmpty()) b = Pair(sentence.exactScore(ids[0], lu, ctx), texts[ids[0]])
+            if (v.length >= SENTENCE_MIN && !cancelled()) {
+                val s = sentence.decodeTop(v, null, lu, ctx, 1, uw, chain).firstOrNull()
+                if (s != null && s.letters == v.length && (b == null || s.score > b.first)) b = Pair(s.score, s.text)
+            }
+            memo[v] = b
+            return b
+        }
+        nearRuns++
+        val scorer = object : NearKeyFix.Scorer {
+            override fun score(variant: String): Double {
+                nearScored++
+                return best(variant)?.first ?: Double.NaN
+            }
+
+            // 粗分:只查词库里有没有这个整词(一次二分,不解码整句),给写法排先后用
+            override fun quick(variant: String): Double {
+                val ids = top(compactKeys, compactIds, variant, variant + '\u0000', emptyList(), ctx, variant)
+                return if (ids.isEmpty()) Double.NaN else sentence.exactScore(ids[0], lu, ctx)
+            }
+        }
+        val pick = NearKeyFix.choose(
+            p, leans, scorer, NEAR_TRIES, NEAR_MARGIN, NEAR_MARGIN_LEAN,
+            { cancelled() },
+        ) ?: return emptyList()
+        val text = best(pick.variant)?.second ?: return emptyList()
+        // 候选文字不能和原写法的第一候选一样(调用者去重,这里只管给)
+        nearHits++
+        if (pick.leaned) {
+            nearLeanHits++
+            typoFix = Pair(p, pick.variant)   // 预览行给「是不是 xxx」:手指确实偏向了那个键才提示
+        }
+        return listOf(Candidate(text, p.length))
+    }
+
     private fun queryRaw(raw: String): List<Candidate> {
         val p = raw.replace("'", "")
         if (p.isEmpty()) return emptyList()
@@ -848,7 +932,9 @@ class PinyinEngine(
             var sentTried = 0
             val whole = rawConsumed(raw, p.length, p.length)
             var fixV: String? = null
-            for (v in Typo.variants(p, TYPO_VARIANTS)) {
+            val lh = leanHint
+            val leans = if (lh != null && lh.fits(p)) lh.leans else null   // 手指落点偏向:偏向的相邻键先试
+            for (v in Typo.variants(p, TYPO_VARIANTS, leans)) {
                 if (found >= TYPO_MAX) break
                 // 学习记录按用户实际打的(带错的)写法记,所以下次同样打错也排在前面
                 val ids = top(compactKeys, compactIds, v, v + '\u0000', emptyList(), ctx, p)
@@ -1015,6 +1101,11 @@ class PinyinEngine(
         const val FUZZ_MAX_LEN = 16  // 提示用的多处容错(按词找):输入超过这么多字母不按词找,只按整句改(SyllableFix 最多 24 个)
         const val FUZZ_MAX_EDITS = 5 // 提示用的多处容错:最多改几处(实际按长度放宽,每 3 个字母 1 处)
         const val TYPO_SENT = 3      // 最多对几个改过的写法拼整句
+        const val NEAR_MIN = 5       // 相邻键整句容错:少于这么多字母不试
+        const val NEAR_MAX = 20      // 多于这么多字母不试(整句解码的成本随长度涨)
+        const val NEAR_TRIES = 6     // 最多给几个写法打分(外加原写法一次)
+        const val NEAR_MARGIN = 5.0  // 换了以后要比原写法高出多少分才采用(对数概率,5.0 约 150 倍);没有实测,第一次用先偏保守。整句里「两个词并成一个词」天然占便宜,所以门槛不能低
+        const val NEAR_MARGIN_LEAN = 3.0   // 手指落点确实偏向这个键时的门槛
         const val SENT_SHOWN = 4     // 整句最多放几个到候选里(含模糊音的)
         const val SENT_WITH_EXACT = 2   // 整串本来就是词时,整句最多放几个
         const val MIXED_MIN = 4      // 少于这么多字母不查混拼(2、3 个字母的纯声母原来就能查)

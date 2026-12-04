@@ -134,6 +134,11 @@ public final class SentenceDecoder {
         return s;
     }
 
+    /** 词库里整个词 id 作为一个词时的分数(和整句里每个词的分数同一把尺子);整串本来就是词时,拿它和整句比。 */
+    public double exactScore(int id, UserFreq user, Map<String, Long> ctx) {
+        return wordScore(id, user, ctx, true);
+    }
+
     private static final java.util.List<Result> EMPTY = java.util.Collections.emptyList();
 
     /** 最好的一句(至少两个词);没有返回 null。 */

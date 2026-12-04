@@ -146,6 +146,27 @@ class DictManagerActivity : Activity() {
                 DictConfig.setAutoCorrect(this, v)
             },
         )
+        learn.addView(rowDivider())
+        learn.addView(
+            switchRow("按键偏移校正", DictConfig.touchBias(this), "学你按键习惯的偏移,边界上的键少按错;只存在本机") { v ->
+                DictConfig.setTouchBias(this, v)
+            },
+        )
+        learn.addView(
+            smallButton("重置按键偏移校正").apply {
+                setOnClickListener {
+                    DictConfig.resetTouchBias(applicationContext)
+                    android.widget.Toast.makeText(this@DictManagerActivity, "已重置,下次弹出键盘从零开始学", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+            smallButtonParams(),
+        )
+        learn.addView(rowDivider())
+        learn.addView(
+            switchRow("拼音:停下来后试相邻键整句改正", DictConfig.nearKey(this), "输入停约 0.35 秒后试一次,有把握的放在候选第二位") { v ->
+                DictConfig.setNearKey(this, v)
+            },
+        )
         userInfo = label("", 13f, alpha = 0.7f).apply { setPadding(0, dpi(8f), 0, dpi(4f)) }
         learn.addView(userInfo)
         learn.addView(

@@ -74,6 +74,8 @@ run_test CharsSelfTest "$PIN"
 run_test UserEnglishSelfTest "SafeFile UserEnglish"
 run_test EnglishPoolSelfTest "EnglishPool"
 run_test PerfSelfTest "$PIN Typo GramPack SentenceDecoder" "" SentenceSelfTest
+run_test NearKeySelfTest "Syllabary Typo LeanHint TouchBias NearKeyFix"
+run_test NearKeySentenceSelfTest "$PIN GramPack SentenceDecoder Typo LeanHint NearKeyFix" "" SentenceSelfTest
 
 
 

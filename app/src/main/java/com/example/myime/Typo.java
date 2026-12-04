@@ -49,6 +49,11 @@ public final class Typo {
         "asx",     // z
     };
 
+    /** 字母 c 在键盘上相邻的键(小写字母以外返回空串)。 */
+    public static String neighbors(char c) {
+        return (c < 'a' || c > 'z') ? "" : NEAR[c - 'a'];
+    }
+
     /** a 和 b 是不是键盘上相邻的键(只认小写字母)。 */
     static boolean near(char a, char b) {
         if (a < 'a' || a > 'z') return false;
@@ -65,6 +70,15 @@ public final class Typo {
      * @return 只差一处、且是合法拼音写法的写法,按可能性从高到低;输入本身就合法或太短太长返回空
      */
     public static List<String> variants(String p, int max) {
+        return variants(p, max, null);
+    }
+
+    /**
+     * 同上。leans(可为 null):和 p 一样长,第 i 个字符是手指在第 i 个字母上偏向的相邻键(没有偏向是空格,见 LeanHint)。
+     * 有偏向的位置先试「换成它偏向的那个键」,排在写反之后、普通相邻键之前;位置不限于出错位置附近
+     * (改完仍要是合法拼音才留,所以离出错位置太远的改动自己就会被丢掉)。长度对不上就当没有。
+     */
+    public static List<String> variants(String p, int max, String leans) {
         int n = p.length();
         List<String> out = new ArrayList<>();
         if (n < 3 || n > MAX_LEN || max <= 0) return out;
@@ -91,6 +105,17 @@ public final class Typo {
             sb.setLength(0);
             sb.append(p, 0, i).append(p.charAt(i + 1)).append(p.charAt(i)).append(p, i + 2, n);
             if (!add(out, seen, sb, max)) return out;
+        }
+        // ②′ 手指落点偏向的那个键(有 leans 才做;离出错位置近的位置先试)
+        if (leans != null && leans.length() == n) {
+            int[] all = positions(0, n - 1, e);
+            for (int i : all) {
+                char lc = leans.charAt(i);
+                if (lc < 'a' || lc > 'z' || lc == p.charAt(i)) continue;
+                sb.setLength(0);
+                sb.append(p, 0, i).append(lc).append(p, i + 1, n);
+                if (!add(out, seen, sb, max)) return out;
+            }
         }
         // ② 按到相邻的键
         for (int i : order) {

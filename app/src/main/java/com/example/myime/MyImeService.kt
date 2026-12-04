@@ -324,9 +324,50 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         const val MAX_CLIP_TOTAL = 300_000   // 剪贴板历史所有条目加起来最多多少字,超了挤掉最旧的(上锁的不挤)
         const val MAX_COPY_WORDS = 300     // 一次复制最多把多少个不同的英文词记成「选过的词」(防止整篇文章把真正选过的挤掉)
         const val TRANS_DEBOUNCE_MS = 600L   // 翻译框停多久才去翻:越长请求越少越省电,越短译文越跟手
+        const val NEAR_IDLE_MS = 350L        // 拼音输入停多久才试「相邻键整句改正」:不是每次按键都算
     }
 
     private val composing = StringBuilder()
+
+    // 手指落点提示(35):leanLetters 是按键盘打下来的字母(和 composing 对得上才有效),leanBuf 是每个字母上手指偏向的相邻键(没偏向是空格)
+    private val leanLetters = StringBuilder()
+    private val leanBuf = StringBuilder()
+
+    /** 刚往 composing 末尾追加了一个字母(追加前长度是 before):记下键盘报的落点偏向。对不上之前记的字母,就当前面都没有偏向。 */
+    private fun noteLean(before: Int) {
+        val lean = keyboardView?.lastLean ?: ' '
+        var ok = leanLetters.length >= before && composing.length > before
+        if (ok) {
+            for (i in 0 until before) {
+                if (leanLetters[i] != composing[i]) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if (!ok) leanBuf.setLength(0)
+        if (leanBuf.length > before) leanBuf.setLength(before)
+        while (leanBuf.length < before) leanBuf.append(' ')
+        leanBuf.append(lean)
+        leanLetters.setLength(0)
+        leanLetters.append(composing)
+    }
+
+    /** 查询用的落点提示:只有 composing 正好是按键盘一个个打出来的前缀时才有;否则 null。 */
+    private fun leanHintFor(code: String): LeanHint? {
+        val n = code.length
+        if (n == 0 || leanLetters.length < n || leanBuf.length < n) return null
+        for (i in 0 until n) {
+            if (leanLetters[i].lowercaseChar() != code[i].lowercaseChar()) return null
+        }
+        return LeanHint(code.lowercase(), leanBuf.substring(0, n))
+    }
+
+    // 相邻键整句改正(37):输入停下来以后试一次,结果插在候选第二位
+    private var nearRun: Runnable? = null
+    private var lastRaw: List<Candidate> = emptyList()   // 最近一次查询的原始结果(合并相邻键候选时用)
+    private var lastRawKey: String = ""
+    private var nearKeyWanted = true
 
     // 组合文本(拼音):已经选好的词先攒在这里,不进目标输入框,只在预览条里和剩下的拼音一起显示;
     // 拼音全选完 / 按空格 / 打标点 / 回车 / 切换时一次性上屏。pickStack 记每次选词(词, 它对应的拼音),退格时按它还原。
@@ -1306,6 +1347,10 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             // 系统省电模式:引擎少做几件费电的事(多种整句、模糊音整句、拼错容错整句、后台建索引)
             it.lowPower = (getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isPowerSaveMode == true
         }
+        // 按键偏移校正、相邻键整句改正:每次弹出键盘读一次设置
+        nearKeyWanted = DictConfig.nearKey(applicationContext)
+        (pinyinEngine as? PinyinEngine)?.nearKeyOn = nearKeyWanted
+        keyboardView?.setTouchBiasOn(DictConfig.touchBias(applicationContext))
 
         enterLabel = enterLabelFor(info)
         if (!restarting) {
@@ -1463,7 +1508,9 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             if (composing.isEmpty()) resetFilter()   // 新的一段输入,上一段留下的筛选不带过来
             if (chunkSel >= 0 && editChunkCode(t[0])) return   // 点中了一个词块:打的字母接在这一块拼音后面,只改这一块
             lastOwnEditAt = SystemClock.uptimeMillis()   // 正在打字:这段时间网页迟到的光标回调不能清掉预览条里的词
+            val before = composing.length
             composing.append(t)
+            noteLean(before)
             showComposing()
             requery()
             return
@@ -1474,7 +1521,9 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             if (isLetter || (ch == '\'' && composing.isNotEmpty())) {
                 main.removeCallbacks(assocClear)
                 lastOwnEditAt = SystemClock.uptimeMillis()   // 同上
+                val before = composing.length
                 composing.append(t)
+                noteLean(before)
                 showComposing()
                 requery()
                 afterCommit()
@@ -2574,6 +2623,10 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         if (wordMode && pe == null) loadKind(KIND_PINYIN)
         // 用户改过的块(编)后面接着打字:尾巴的拼音要带着前面那个字的上下文查,才有「编译」这类联想(译)
         val tailJob = if (mode == Mode.PINYIN && !wordMode && !exact && strokes == null) makeTailJob(code) else null
+        val hint = leanHintFor(code)   // 手指落点提示:查询线程里交给引擎(引擎自己核对输入串对得上才用)
+        nearRun?.let { main.removeCallbacks(it) }   // 又有新输入:还没跑的「停下来后改正」作废
+        val nearOk = nearKeyWanted && mode == Mode.PINYIN && !wordMode && !exact && strokes == null && tailJob == null &&
+            engine is PinyinEngine && code.length >= engine.nearMin
         worker.execute {
             if (gen != queryGen) return@execute   // 排队期间已有更新的输入:这个旧查询不用算了(最新一次的任务一定会跑)
             val dg = diag   // 查询过程中开关被改也不会算出离谱的耗时
@@ -2608,6 +2661,8 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             val result = try {
                 (engine as? PinyinEngine)?.stale = { gen != queryGen }   // 查询中途又有新按键,贵的几步就不做了
                 (engine as? EnglishEngine)?.stale = { gen != queryGen }  // 英文前缀和纠错扫描也能被后来的按键打断
+                (engine as? PinyinEngine)?.leanHint = hint
+                (engine as? EnglishEngine)?.leanHint = hint
                 val isStale: () -> Boolean = { gen != queryGen }   // 笔画查询的取消函数:按参数传,不存在引擎里(主线程同步查不会误用)
                 val found: List<Candidate> = when {
                     wordMode && engine is StrokeEngine -> engine.queryWords(code, pe, exact, isStale)
@@ -2638,10 +2693,63 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             main.post {
                 if (gen == queryGen) {
                     pendingTail = tailInfo
+                    lastRaw = result
+                    lastRawKey = key
                     applyCandidates(key, result)
+                    if (nearOk) scheduleNear(gen, code, key)
                 }
             }
         }
+    }
+
+    /** 输入停下来 NEAR_IDLE_MS 以后试一次相邻键整句改正;期间又有新输入(queryGen 变了)就作废。 */
+    private fun scheduleNear(gen: Int, code: String, key: String) {
+        val r = Runnable { runNear(gen, code, key) }
+        nearRun = r
+        main.postDelayed(r, NEAR_IDLE_MS)
+    }
+
+    private fun runNear(gen: Int, code: String, key: String) {
+        if (gen != queryGen || mode != Mode.PINYIN || composing.toString() != code || lastRawKey != key) return
+        val pe = pinyinEngine as? PinyinEngine ?: return
+        val trad = tradReady
+        val tradNow = tradOn
+        worker.execute {
+            if (gen != queryGen) return@execute
+            val extra: List<Candidate> = try {
+                pe.stale = { gen != queryGen }
+                val e = pe.nearAlternatives(code)
+                if (trad && e.isNotEmpty()) {
+                    TradConv.convert(e, tradNow)   // 和普通查询一样,在后台线程先算好(有缓存),主线程再用时是命中
+                    GlyphFilter.filter(e)
+                }
+                e
+            } catch (t: Throwable) {
+                emptyList()
+            }
+            pe.clearStale()
+            if (diag) AppLog.d("MyIme", pe.nearStats())
+            if (extra.isEmpty()) return@execute
+            main.post {
+                if (gen == queryGen && lastRawKey == key && composing.toString() == code) mergeNear(key, extra)
+            }
+        }
+    }
+
+    /** 把相邻键改正的候选放在第二位(第一位和整句切块行不动),重新显示。已有的同一句不重复放。 */
+    private fun mergeNear(key: String, extra: List<Candidate>) {
+        val base = lastRaw
+        if (base.isEmpty()) return
+        val seen = HashSet<String>()
+        for (c in base) seen.add(c.text)
+        val add = ArrayList<Candidate>(1)
+        for (c in extra) if (seen.add(c.text)) add.add(c)
+        if (add.isEmpty()) return
+        val merged = ArrayList<Candidate>(base.size + add.size)
+        merged.addAll(base)
+        merged.addAll(1, add)
+        lastRaw = merged
+        applyCandidates(key, merged)
     }
 
     private fun applyCandidates(code: String, list0: List<Candidate>) {
@@ -3575,9 +3683,10 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             if (auto && !skipAuto && typed.length >= 3 && typed.all { it.code < 128 } &&
                 DictConfig.autoCorrect(applicationContext)
             ) {
+                // 只在有把握时自动改(只差一个字母且明显比第二名好,或我以前选过);没把握的只留在候选里
                 val fix = candidates.firstOrNull { it.kind == 1 }
                 val known = englishEngine?.isKnown(typed.lowercase()) ?: true
-                if (fix != null && !known) {
+                if (fix != null && fix.sure && !known) {
                     text = fix.text
                     fixed = text != typed
                 }
