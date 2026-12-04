@@ -216,7 +216,23 @@ class PinyinEngine(
      * 这次查询是不是已经过期(又有了更新的按键):由键盘服务在每次查询前设置。
      * 贵的几步(整句、混拼、拼错容错)开始前看一眼,过期了就不做了——结果反正会被丢掉。
      */
-    @Volatile var stale: (() -> Boolean)? = null
+    var stale: (() -> Boolean)?
+        get() = staleLocal.get()
+        set(v) {
+            staleLocal.set(v)
+        }
+
+    /**
+     * stale 每个线程各存各的:只有设置它的那个线程(后台查询线程)读得到。
+     * 以前是一个所有线程共用的字段:候选还没回来就按空格时,主线程同步查一次,会读到后台线程上一次留下的「已过期」函数,
+     * 误以为自己被取消,跳过整句解码等步骤,第一候选就会变差。
+     */
+    private val staleLocal = ThreadLocal<(() -> Boolean)?>()
+
+    /** 后台查询做完了:把这个线程上的过期函数清掉,免得后面别的任务(不带取消的查询)读到旧的。 */
+    fun clearStale() {
+        staleLocal.remove()
+    }
 
     /** 拼错容错最近一次真的改对了:(用户打的输入, 改正后的拼音)。键盘用它在预览行给「是不是 xxx」;只有对得上当前输入才用。 */
     @Volatile var typoFix: Pair<String, String>? = null

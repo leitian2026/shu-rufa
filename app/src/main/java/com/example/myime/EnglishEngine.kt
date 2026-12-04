@@ -35,9 +35,23 @@ class EnglishEngine(
     @Volatile
     var pick: UserFreq? = null
 
-    /** 当前英文查询是否已过期;由键盘服务按查询代数设置。 */
-    @Volatile
-    var stale: () -> Boolean = { false }
+    /**
+     * 当前英文查询是否已过期;由键盘服务按查询代数设置。
+     * 每个线程各存各的:主线程同步查询(候选没回来就按空格)读到的永远是「没过期」,不会读到后台线程留下的旧函数。
+     */
+    var stale: () -> Boolean
+        get() = staleLocal.get() ?: NOT_STALE
+        set(v) {
+            staleLocal.set(v)
+        }
+
+    private val staleLocal = ThreadLocal<() -> Boolean>()
+    private val NOT_STALE: () -> Boolean = { false }
+
+    /** 后台查询做完了:清掉这个线程上的过期函数。 */
+    fun clearStale() {
+        staleLocal.remove()
+    }
 
     init {
         val ord = order ?: IdxSort.by(words.size) { lowerById[it] }

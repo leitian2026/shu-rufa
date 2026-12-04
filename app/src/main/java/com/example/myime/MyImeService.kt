@@ -2629,6 +2629,8 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
                 ErrorHint.set("query", ErrorHint.of("查询出错", t))
                 emptyList()
             }
+            (engine as? PinyinEngine)?.clearStale()   // 这次查询做完了:过期函数不留在线程上,后面别的任务读到旧的会误以为被取消
+            (engine as? EnglishEngine)?.clearStale()
             if (dg) {
                 val dt = android.os.SystemClock.elapsedRealtime() - tq
                 if (dt >= 40) AppLog.d("MyIme", "slow query len=${code.length} ${dt}ms")   // 单次查询超过 40ms 才记
