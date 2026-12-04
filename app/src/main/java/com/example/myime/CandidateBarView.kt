@@ -25,6 +25,7 @@ private const val HINT_RED = 0xFFE5484D.toInt()
 
 /** 拼错时每一处错用一种颜色(第一处红色),预览里打错的字母和「改正拼音」里对应的字母用同一种颜色,一眼对得上。 */
 private val ERR_COLORS = intArrayOf(0xFFFF1744.toInt(), 0xFFFF9100.toInt(), 0xFFAA00FF.toInt(), 0xFF00BFA5.toInt(), 0xFF2979FF.toInt())
+private const val DONE_ALPHA = 90   // 自动补上的字母底色的透明度(约 35%)
 
 /**
  * 键盘上方的三条白色区域(高度固定,不会跳动):
@@ -59,7 +60,7 @@ class CandidateBarView(
     private var pinPopup: PopupWindow? = null   // 长按弹出的信息条:不会自己消失,只在候选变了 / 点别处 / 键盘收起时收起
 
     private var composing = ""
-    private var done: IntArray = IntArray(0)   // 预览里「自动补上的字母」的范围(开始, 结束, 开始, 结束 …),用强调色画
+    private var done: IntArray = IntArray(0)   // 预览里「自动补上的字母」的范围(开始, 结束, 开始, 结束 …),底下垫淡琥珀色底
     private var errs: IntArray = IntArray(0)   // 预览里「打错的字母」(开始, 结束, 第几处错, …):按第几处错用不同颜色画,带下划线
 
     // 候选行最左边的「改正拼音」小块(gui qiu):拼错且能改对时才有,点一下就改;没有时 fixText = null
@@ -127,6 +128,8 @@ class CandidateBarView(
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val donePaint = Paint(Paint.ANTI_ALIAS_FLAG)   // 自动补上的字母的底色块
+    private val doneRect = RectF()
     private val path = Path()
     private val tmp = RectF()
     private var candBase = 0f
@@ -584,7 +587,7 @@ class CandidateBarView(
         return false
     }
 
-    /** 画预览的 [a, b) 一段:打错的字母按第几处错用不同颜色并加下划线;自动补上的字母(done 里的范围)用强调色,其余用 base;返回画完的 x。 */
+    /** 画预览的 [a, b) 一段:打错的字母按第几处错用不同颜色并加下划线;自动补上的字母(done 里的范围)字用 base、底下垫一块淡琥珀色底,其余用 base;返回画完的 x。 */
     private fun drawComposeRange(canvas: Canvas, a: Int, b: Int, x0: Float, y: Float, base: Int): Float {
         var x = x0
         var pos = a
@@ -593,10 +596,19 @@ class CandidateBarView(
             val d = doneAt(pos)
             var stop = pos + 1
             while (stop < b && errAt(stop) == e && doneAt(stop) == d) stop++
-            composePaint.color = if (e >= 0) ERR_COLORS[e % ERR_COLORS.size] else if (d) palette.accent else base
+            val w = composePaint.measureText(composing, pos, stop)
+            if (d && e < 0) {
+                // 补上的字母:只在这一段底下画一块圆角底色,不改字母宽度,所以点中词块的淡底、光标线位置不受影响
+                donePaint.color = palette.clipBarB
+                donePaint.alpha = DONE_ALPHA
+                val pad = context.dpf(1f)
+                doneRect.set(x - pad, stripH * 0.15f, x + w + pad, stripH * 0.85f)
+                canvas.drawRoundRect(doneRect, context.dpf(3f), context.dpf(3f), donePaint)
+            }
+            composePaint.color = if (e >= 0) ERR_COLORS[e % ERR_COLORS.size] else base
             composePaint.isUnderlineText = e >= 0
             canvas.drawText(composing, pos, stop, x, y, composePaint)
-            x += composePaint.measureText(composing, pos, stop)
+            x += w
             pos = stop
         }
         composePaint.isUnderlineText = false
