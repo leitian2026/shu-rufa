@@ -12,6 +12,7 @@ public final class TouchBias {
     public static final int ZONES = 3;
     public static final float CLAMP = 0.15f;      // 偏移最大是键宽 / 键高的 15%
     public static final int MIN_SAMPLES = 24;     // 一个区至少这么多次按键才开始挪
+    public static final float NUDGE = 0.01f;      // 每次「按错了」的反馈挪多少(键宽 / 键高的 1%)
     private static final float ALPHA = 0.03f;     // 滑动平均的速度
     private static final float MAX_SAMPLE = 0.5f; // 偏移超过半个键的不算(不是这个键)
 
@@ -61,6 +62,23 @@ public final class TouchBias {
 
     private static float clamp(float v) {
         return v > CLAMP ? CLAMP : (v < -CLAMP ? -CLAMP : v);
+    }
+
+    /**
+     * 按错的反馈(0.50.0):用户把某个字母改成了它的相邻键(点了「是不是 xxx」,或打错后马上退格改成相邻的字母),
+     * 说明手指落在了本来要按的键的反方向。lean 是「从按错的键指向本来要按的键」的方向(LEAN_LEFT 等):
+     * 本来要按的键在左边,说明手指落在了它的右边,所以这个区的偏移往右加一点(落点会往左挪),其余方向同理。
+     * 每次只动 NUDGE(键宽 / 键高的 1%),受 CLAMP 限制;不算进样本数(不会让一个没攒够样本的区提前开始挪)。
+     */
+    public void nudge(int zone, int lean) {
+        switch (lean) {
+            case LEAN_LEFT: dx[zone] = clamp(dx[zone] + NUDGE); break;
+            case LEAN_RIGHT: dx[zone] = clamp(dx[zone] - NUDGE); break;
+            case LEAN_UP: dy[zone] = clamp(dy[zone] + NUDGE); break;
+            case LEAN_DOWN: dy[zone] = clamp(dy[zone] - NUDGE); break;
+            default: return;
+        }
+        dirty = true;
     }
 
     public boolean dirty() {

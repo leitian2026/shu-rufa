@@ -112,6 +112,33 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         return if (c in 'a'..'z') c else ' '
     }
 
+    private fun findLetterKey(c: Char): Int {
+        val lc = c.lowercaseChar()
+        for (i in keys.indices) {
+            if (isLetterKey(i) && keys[i].value[0].lowercaseChar() == lc) return i
+        }
+        return -1
+    }
+
+    /**
+     * 按错的反馈(0.50.0):用户把 typed 改成了 intended(相邻的字母键)。把「从 typed 指向 intended 的方向」告诉触点偏移,
+     * 它往那个方向多挪一点点(TouchBias.nudge)。关着校正、找不到键、两个键不相邻时什么都不做。
+     * 只在用户改字母那一下调用(很少),找两个键最多比较几十次。
+     */
+    fun noteTouchError(typed: Char, intended: Char) {
+        if (!biasOn) return
+        val a = findLetterKey(typed)
+        val b = findLetterKey(intended)
+        if (a < 0 || b < 0 || a == b) return
+        val ra = rects[a]
+        val rb = rects[b]
+        if (ra.width() <= 0f || ra.height() <= 0f) return
+        val fx = (rb.centerX() - ra.centerX()) / ra.width()
+        val fy = (rb.centerY() - ra.centerY()) / ra.height()
+        if (fx > 1.6f || fx < -1.6f || fy > 1.6f || fy < -1.6f) return   // 不是相邻的键
+        bias.nudge(TouchBias.zoneOf(ra.centerX(), width.toFloat()), TouchBias.leanOf(fx, fy, 0.3f))
+    }
+
     /** 同步调用 onKey,期间 lastLean 是这一下的落点偏向。 */
     private fun fireKey(spec: KeySpec, lean: Char) {
         lastLean = lean

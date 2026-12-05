@@ -325,6 +325,8 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         const val MAX_COPY_WORDS = 300     // 一次复制最多把多少个不同的英文词记成「选过的词」(防止整篇文章把真正选过的挤掉)
         const val TRANS_DEBOUNCE_MS = 600L   // 翻译框停多久才去翻:越长请求越少越省电,越短译文越跟手
         const val NEAR_IDLE_MS = 350L        // 拼音输入停多久才试「相邻键整句改正」:不是每次按键都算
+        const val QUICK_RETYPE_MS = 1500L    // 退格删掉一个字母后,多久之内在同一位打了它的相邻键,算「按错了又改」
+        const val PICK_BUCKETS = 6           // 选词位置统计分几格:第 1~5 个,和第 6 个以后
     }
 
     private val composing = StringBuilder()
@@ -351,6 +353,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         leanBuf.append(lean)
         leanLetters.setLength(0)
         leanLetters.append(composing)
+        checkQuickRetype(before)
     }
 
     /** 查询用的落点提示:只有 composing 正好是按键盘一个个打出来的前缀时才有;否则 null。 */
@@ -367,6 +370,63 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
     private var nearRun: Runnable? = null
     private var lastNearKey: String = ""   // 最近一次安排「停下来后改正」时的输入串(对不上就不用)
     private var nearKeyWanted = true
+
+    // 按错的反馈(40、41):用户把某个字母改成了它的相邻键,告诉键盘的触点偏移(KeyboardView.noteTouchError)
+    private var bsLetter = '\u0000'   // 刚用退格删掉的字母(没删过是 0)
+    private var bsPos = -1             // 它原来在输入串的第几位
+    private var bsAt = 0L
+
+    /** 退格删掉了输入串里第 pos 位的字母 c:记下来,马上在同一位打了它的相邻键就是「按错了又改」。 */
+    private fun noteDeleted(c: Char, pos: Int) {
+        bsLetter = if (c in 'a'..'z' || c in 'A'..'Z') c.lowercaseChar() else '\u0000'
+        bsPos = pos
+        bsAt = SystemClock.uptimeMillis()
+    }
+
+    /**
+     * 刚在第 before 位打了新字母:如果上一步是退格删掉同一位的字母、间隔不到 QUICK_RETYPE_MS、而且新字母是被删字母的相邻键,
+     * 就当作「按错了又改」告诉触点偏移。只用一次;其余情况不记。
+     */
+    private fun checkQuickRetype(before: Int) {
+        val gone = bsLetter
+        if (gone == '\u0000') return
+        bsLetter = '\u0000'
+        if (before != bsPos || SystemClock.uptimeMillis() - bsAt > QUICK_RETYPE_MS || before >= composing.length) return
+        val y = composing[before].lowercaseChar()
+        if (y == gone || Typo.neighbors(gone).indexOf(y) < 0) return
+        keyboardView?.noteTouchError(gone, y)
+    }
+
+    // 候选统计(46):只在调试日志开着时统计,只在内存里,不存任何文字内容
+    private val pickRank = IntArray(PICK_BUCKETS)   // 选的是第几个候选(0 起,最后一格是更靠后的)
+    private var pickTotal = 0
+    private val topSeen = HashMap<String, String>()   // 输入串 → 上一次的第一候选(最多记 256 个,满了清空)
+    private var topChecks = 0                         // 同一个输入串又出现了几次
+    private var topChanges = 0                        // 其中第一候选换了人几次(上一个词变了、学到新词也算)
+
+    private fun notePick(index: Int) {
+        pickRank[if (index >= PICK_BUCKETS) PICK_BUCKETS - 1 else index]++
+        pickTotal++
+        if (pickTotal % 20 == 0) AppLog.d("MyIme", pickStatsLine())
+    }
+
+    private fun noteTop(code: String, first: String) {
+        if (topSeen.size > 256) topSeen.clear()
+        val old = topSeen.put(code, first) ?: return
+        topChecks++
+        if (old != first) topChanges++
+    }
+
+    private fun pickStatsLine(): String {
+        val sb = StringBuilder("选词位置(共${pickTotal}次):")
+        for (i in 0 until PICK_BUCKETS) {
+            if (i > 0) sb.append(' ')
+            sb.append(if (i == PICK_BUCKETS - 1) "第${i + 1}个以后" else "第${i + 1}个").append('=').append(pickRank[i])
+            if (pickTotal > 0) sb.append('(').append(pickRank[i] * 100 / pickTotal).append("%)")
+        }
+        sb.append(";同一输入串第一名换人 ").append(topChanges).append('/').append(topChecks)
+        return sb.toString()
+    }
 
     // 组合文本(拼音):已经选好的词先攒在这里,不进目标输入框,只在预览条里和剩下的拼音一起显示;
     // 拼音全选完 / 按空格 / 打标点 / 回车 / 切换时一次性上屏。pickStack 记每次选词(词, 它对应的拼音),退格时按它还原。
@@ -1765,7 +1825,10 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         }
         if (composing.isNotEmpty()) {
             if (chunkSel >= 0 && editChunkCode(null)) return   // 点中了一个词块:退格只退这一块拼音的最后一个字母
+            val goneChar = composing[composing.length - 1]
+            val gonePos = composing.length - 1
             composing.deleteCharAt(composing.length - 1)
+            noteDeleted(goneChar, gonePos)
             if (composing.isEmpty() && pickStack.isNotEmpty()) undoLastPick()
             showComposing()
             requery()
@@ -2757,6 +2820,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         if (mode == Mode.PINYIN || mode == Mode.STROKE) shown = GlyphFilter.filter(shown)
         candidatesFor = code
         candidates = shown
+        if (diag && shown.isNotEmpty() && code.isNotEmpty()) noteTop(code, shown[0].text)
         candidateBar?.setStale(false)
         pushToBar(shown)
         // 拼音打错了(qui)且能改成合法拼音(qiu):预览里打错的字母按第几处错用不同颜色画,候选行最左边给改正后的拼音(同色),点一下就换成它。
@@ -2841,7 +2905,8 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
     /**
      * 中文候选(拼音/笔画,含联想词)里,某个词有对应的表情,就把表情(kind=3)放在整个候选列表的**最后**(0.49.2 起)。
      * 以前是紧跟在对应的词后面,每多一个有表情的词,后面的候选就往后挤一两格,所以多打一个字母,第 2、3 个候选的位置就会变;
-     * 现在真候选的位置不受表情影响。表情不会排在第一位,空格/标点自动上屏的仍是原来的第一候选;
+     * 现在真候选的位置不受表情影响。表情格显示「词→表情」(用 Candidate.show),所以看得出是哪个词的表情;点了只上屏表情。
+     * 表情不会排在第一位,空格/标点自动上屏的仍是原来的第一候选;
      * 按候选从前到后找,最多放 4 个(每个词最多 2 个,同一个表情不重复),免得候选栏被表情占满。
      */
     private fun withEmoji(list: List<Candidate>): List<Candidate> {
@@ -2857,7 +2922,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
                 if (extra != null && extra.size >= 4) break
                 if (!seenE.add(e)) continue
                 if (extra == null) extra = ArrayList(4)
-                extra.add(Candidate(e, c.consumed, 3))
+                extra.add(Candidate(e, c.consumed, 3, c.text + "→" + e))   // 显示「好→👍」,点了只上屏表情(上屏用 text,不用 show)
             }
         }
         if (extra == null) return list
@@ -3205,6 +3270,16 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         if (mode != Mode.PINYIN || composing.isEmpty()) return
         val fix = hintFixNow() ?: return
         candidateBar?.setFixChip(null, NO_INTS)   // 点了就消失,不等新候选出来
+        // 按错的反馈(40):只差一个字母、而且是相邻键(i 按成 u),说明那一下手指落偏了
+        val old = composing.toString()
+        if (old.length == fix.length) {
+            var at = -1
+            var diffs = 0
+            for (i in old.indices) if (old[i] != fix[i]) { diffs++; at = i }
+            if (diffs == 1 && Typo.neighbors(old[at].lowercaseChar()).indexOf(fix[at].lowercaseChar()) >= 0) {
+                keyboardView?.noteTouchError(old[at], fix[at])
+            }
+        }
         composing.setLength(0)
         composing.append(fix)
         showComposing()
@@ -3475,6 +3550,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         }
         if (candidatesFor != queryKey() && !staleUsable(queryKey())) return // 过期的点击
         val c = candidates.getOrNull(index) ?: return
+        if (diag && c.kind != 3) notePick(index)   // 46:调试日志开着时统计选的是第几个(表情不算)
         if (mode == Mode.ENGLISH) {
             pickEnglish(ic, c)
             return

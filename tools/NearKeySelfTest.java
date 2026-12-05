@@ -74,6 +74,35 @@ public class NearKeySelfTest {
         // 区
         check(TouchBias.zoneOf(0f, 900f) == 0 && TouchBias.zoneOf(450f, 900f) == 1 && TouchBias.zoneOf(899f, 900f) == 2, "三个区");
         check(TouchBias.zoneOf(-5f, 900f) == 0 && TouchBias.zoneOf(5000f, 900f) == 2, "区的边界夹住");
+        // 按错的反馈 nudge:本来要按的键在左边 → 手指落在右边 → dx 加,落点往左挪
+        TouchBias nb = new TouchBias();
+        for (int i = 0; i < TouchBias.MIN_SAMPLES; i++) nb.learn(1, 0f, 0f);   // 攒够样本,偏移是 0
+        check(nb.shiftX(1, 100f) == 0f && nb.shiftY(1, 100f) == 0f, "nudge 前不挪");
+        nb.clearDirty();
+        nb.nudge(1, TouchBias.LEAN_LEFT);
+        check(nb.dirty(), "nudge 后有变化要存");
+        check(Math.abs(nb.shiftX(1, 100f) - (-1f)) < 0.001f, "本来要按左边:落点往左挪 1% " + nb.shiftX(1, 100f));
+        nb.nudge(1, TouchBias.LEAN_RIGHT);
+        nb.nudge(1, TouchBias.LEAN_RIGHT);
+        check(Math.abs(nb.shiftX(1, 100f) - 1f) < 0.001f, "再往右两次:落点往右挪 1% " + nb.shiftX(1, 100f));
+        nb.nudge(1, TouchBias.LEAN_UP);
+        check(Math.abs(nb.shiftY(1, 100f) - (-1f)) < 0.001f, "本来要按上边:落点往上挪 1% " + nb.shiftY(1, 100f));
+        nb.nudge(1, TouchBias.LEAN_DOWN);
+        nb.nudge(1, TouchBias.LEAN_DOWN);
+        check(Math.abs(nb.shiftY(1, 100f) - 1f) < 0.001f, "再往下两次:落点往下挪 1% " + nb.shiftY(1, 100f));
+        nb.clearDirty();
+        nb.nudge(1, TouchBias.LEAN_NONE);
+        check(!nb.dirty(), "没有方向:什么也不做");
+        TouchBias nc = new TouchBias();
+        for (int i = 0; i < 100; i++) nc.nudge(2, TouchBias.LEAN_UP);
+        check(!nc.active(2), "只有 nudge、没有样本:这个区不会提前开始挪");
+        TouchBias nd = new TouchBias();
+        for (int i = 0; i < TouchBias.MIN_SAMPLES; i++) nd.learn(0, 0f, 0f);
+        for (int i = 0; i < 100; i++) nd.nudge(0, TouchBias.LEAN_UP);
+        check(Math.abs(nd.shiftY(0, 100f) - (-15f)) < 0.01f, "反复 nudge 受 15% 限制 " + nd.shiftY(0, 100f));
+        TouchBias ne = new TouchBias();
+        ne.decode(nd.encode());
+        check(Math.abs(ne.shiftY(0, 100f) - nd.shiftY(0, 100f)) < 0.001f, "nudge 的结果能存取");
         // 偏向
         check(TouchBias.leanOf(0.1f, 0.1f, 0.3f) == TouchBias.LEAN_NONE, "中间不算偏向");
         check(TouchBias.leanOf(-0.4f, 0.1f, 0.3f) == TouchBias.LEAN_LEFT, "偏左");

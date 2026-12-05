@@ -46,17 +46,32 @@ object TradConv {
         d.conv("学")
     }
 
-    /** 候选列表整体转成繁体(trad=true)或简体(false),表情候选 kind=3 不动,转完相同的只留第一个。一个字都没变就原样返回,不新建列表。 */
+    /** 候选列表整体转成繁体(trad=true)或简体(false),表情候选 kind=3 的上屏文字不动(显示的「词→表情」里的词跟着转),转完相同的只留第一个。一个字都没变就原样返回,不新建列表。 */
     fun convert(list: List<Candidate>, trad: Boolean): List<Candidate> {
         if (list.isEmpty()) return list
         val d = if (trad) toTradDir else toSimpDir
         var changed = false
-        for (c in list) if (c.kind != 3 && d.conv(c.text) != c.text) { changed = true; break }
+        for (c in list) {
+            if (c.kind != 3) {
+                if (d.conv(c.text) != c.text) { changed = true; break }
+            } else if (c.show != null && d.conv(c.show) != c.show) {   // 表情格显示「词→表情」,词要跟着转
+                changed = true
+                break
+            }
+        }
         if (!changed) return list
         val seen = HashSet<String>()
         val out = ArrayList<Candidate>(list.size)
         for (c in list) {
-            val c2 = if (c.kind == 3) c else {
+            val c2 = if (c.kind == 3) {
+                val sh = c.show
+                if (sh == null) {
+                    c
+                } else {
+                    val s2 = d.conv(sh)
+                    if (s2 == sh) c else Candidate(c.text, c.consumed, 3, s2)
+                }
+            } else {
                 val t = d.conv(c.text)
                 if (t == c.text) c else Candidate(t, c.consumed, c.kind, c.show?.let { d.conv(it) })
             }
