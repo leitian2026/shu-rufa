@@ -1403,8 +1403,6 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         (pinyinEngine as? PinyinEngine)?.let {
             it.fuzzyMask = DictConfig.fuzzy(applicationContext)
             it.maxCandidates = DictConfig.candidates(applicationContext)
-            // 系统省电模式:引擎少做几件费电的事(多种整句、模糊音整句、拼错容错整句、后台建索引)
-            it.lowPower = (getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isPowerSaveMode == true
         }
         // 按键偏移校正、相邻键整句改正:每次弹出键盘读一次设置
         nearKeyWanted = DictConfig.nearKey(applicationContext)
@@ -1439,7 +1437,7 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
             inputRoot?.requestLayout()   // 让系统按新的悬浮状态 / 位置重算「哪里接收触摸」
         }
         keyboardView?.refresh()
-        keyboardView?.refreshMotion()   // 气泡要不要跑动画:每次开始输入重读一次(系统关了动画 / 省电模式就不跑)
+        keyboardView?.refreshMotion()   // 气泡要不要跑动画:每次开始输入重读一次(系统关了动画就不跑)
         candidateBar?.refresh()
         candidateBar?.setComposing("")
         candidateBar?.setCandidates(emptyList(), animate = false)

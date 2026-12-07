@@ -11,13 +11,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 几台自己的手机共享词频学习数据(拼音 / 笔画的选词记录 + 中文联想)。只共享这三样,别的数据一概不碰(白名单,见 LearnShare)。
- * 核心流程在 LearnSyncCore(纯 JDK,有自测);这里是 Android 一侧:什么时候同步、省电判断、密钥、设置。
+ * 核心流程在 LearnSyncCore(纯 JDK,有自测);这里是 Android 一侧:什么时候同步、密钥、设置。
  *
  * 通道:复用备份用的坚果云账号和文件夹,每台手机只写自己的 myime-learn-<设备ID>.lrn,从不改别人的。
  * 密钥:从内置的备份密码(BuildConfig.BACKUP_PASSWORD)用固定盐派生,不用手动输入;和备份密钥是两把不同的密钥。
  *       前提:几台手机装的是同一个构建(同一个 BACKUP_PASSWORD),每台都设过坚果云账号。密码一旦用过就不能改。
  *
- * 省电:没有定时器、没有后台常驻、不用 WorkManager,只在键盘收起 / 弹出时做几个便宜的判断(开关、时间、攒了多少、省电模式、电量、有没有网),
+ * 省电:没有定时器、没有后台常驻、不用 WorkManager,只在键盘收起 / 弹出时做几个便宜的判断(开关、时间、攒了多少、有没有网),
  * 全部满足才另开低优先级线程同步一次。Wi-Fi 和流量都可以(用户要求);失败不连续重试,隔几小时再说。
  *   - 上传:键盘收起时,自上次上传以来新学 ≥300 次且距上次上传 ≥1 天;或者有新学的且超过 7 天;第一次(从没上传过)有数据就传。
  *   - 拉取:键盘弹出时,距上次拉取 ≥1 天(没变化的远端文件只列一次目录,不下载)。上传前一定先拉取一次再合并。
@@ -135,7 +135,6 @@ object LearnSync {
             val pullDue = !hidden && (lastPull == 0L || gapPull >= PULL_GAP_MS)
             if (!pushDue && !pullDue) return
 
-            if (BackupManager.lowPower(app)) return
             if (!online(app)) {
                 p.edit().putLong(K_NEXT, now + RETRY_NET_MS).apply()
                 return

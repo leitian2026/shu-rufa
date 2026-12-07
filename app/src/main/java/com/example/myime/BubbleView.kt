@@ -7,7 +7,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
@@ -29,7 +28,7 @@ import android.view.View
  * 气泡和备选条在键盘上方时(顶排的键)会画到键盘视图外面、盖住候选栏:父布局都关了裁剪,这里按键帽的位置算好范围,
  * 每帧只重绘会到的最大范围,并保证撤掉时擦得干净。
  *
- * 省电:系统把动画关了(时长缩放为 0)或开了省电模式时,气泡不再每帧重绘,直接画成弹完的样子,按下到撤掉之间一帧都不跑。
+ * 省电:系统把动画关了(时长缩放为 0)时,气泡不再每帧重绘,直接画成弹完的样子,按下到撤掉之间一帧都不跑。
  */
 class BubbleView(context: Context) : View(context) {
 
@@ -60,7 +59,7 @@ class BubbleView(context: Context) : View(context) {
     private var fillColor = 0
     private var textColor = 0
 
-    /** false = 系统关了动画或开了省电模式:气泡直接画成弹完的样子,不跑每帧重绘。每次开始输入时重读一次。 */
+    /** false = 系统关了动画:气泡直接画成弹完的样子,不跑每帧重绘。每次开始输入时重读一次。 */
     private var animOn = true
 
     // ---------------------------------------------------------------- 按下高亮
@@ -105,8 +104,8 @@ class BubbleView(context: Context) : View(context) {
     }
 
     /**
-     * 重新读一次「要不要跑动画」:系统动画时长缩放为 0,或开了省电模式,就不跑。
-     * 只在创建时和每次开始输入时调用一次,不在每次按键时读(读设置和省电状态都是跨进程查询)。
+     * 重新读一次「要不要跑动画」:系统动画时长缩放为 0,就不跑。
+     * 只在创建时和每次开始输入时调用一次,不在每次按键时读(读设置是跨进程查询)。
      */
     fun refreshMotion() {
         var off = false
@@ -115,10 +114,6 @@ class BubbleView(context: Context) : View(context) {
             if (!off) {
                 val scale = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
                 if (scale == 0f) off = true
-            }
-            if (!off) {
-                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                if (pm != null && pm.isPowerSaveMode) off = true
             }
         } catch (e: Exception) {
             // 读不到就当没关,照常动画

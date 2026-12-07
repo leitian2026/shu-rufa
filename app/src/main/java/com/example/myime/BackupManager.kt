@@ -1,14 +1,10 @@
 package com.example.myime
 
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.BatteryManager
 import android.os.Build
-import android.os.PowerManager
 import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.Settings
@@ -47,7 +43,7 @@ import java.util.zip.ZipOutputStream
  * 以后加新功能,数据放在这两处就自动进备份、自动能还原;不进备份的只有:备份密码、坚果云账号和剪贴板数据密钥(都在 backupcfg)、
  * 词库缓存。剪贴板历史(user/clips.txt、trash.txt)会进备份:本机是 Keystore 加密的,备份时解成明文放进已加密的备份包,见 ClipStore.plainBytes。翻译接口的密钥在 dictcfg 里,会随设置一起加密保存。
  *
- * 省电:没有定时器、没有后台常驻;自动备份(只传坚果云)只在键盘收起时做几个便宜的判断(开关、时间、省电模式、电量、文件修改时间),
+ * 省电:没有定时器、没有后台常驻;自动备份(只传坚果云)只在键盘收起时做几个便宜的判断(开关、时间、文件修改时间),
  * 满足全部条件才另开低优先级线程备份一次;压缩用最快档;备份密钥已缓存,不再做耗时的密码运算。
  */
 object BackupManager {
@@ -59,7 +55,6 @@ object BackupManager {
 
     private const val RECHECK_MS = 6L * 3600 * 1000     // 没有变化时,6 小时后再看一眼
     private const val RECHECK_NET_MS = 3600L * 1000       // 当前不是 Wi-Fi,1 小时后再看
-    private const val LOW_BATTERY_PERCENT = 20
 
     /**
      * 备份前要先把内存里还没落盘的数据写到文件。新功能如果在内存里攒数据、延迟写盘,用 addFlusher 登记一个"立刻落盘"的函数,
@@ -384,21 +379,9 @@ object BackupManager {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    /** 电池低(且没在充电)或系统开着省电模式:自动备份先不做,等条件好了再说。 */
-    internal fun lowPower(ctx: Context): Boolean {
-        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null && pm.isPowerSaveMode) return true
-        val i = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false   // 粘性广播,只读一次,不注册接收器
-        val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-        val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-        val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        return !charging && level >= 0 && scale > 0 && level * 100 / scale < LOW_BATTERY_PERCENT
-    }
-
     /**
      * 键盘收起时调用。按"从便宜到贵"的顺序判断,任何一步不满足就立刻返回:
-     * 开着自动备份、设过密码 → 到了下次时间 → 设了坚果云账号 → 没有别的备份在跑 → 不在省电模式 / 电量够 →
+     * 开着自动备份、设过密码 → 到了下次时间 → 设了坚果云账号 → 没有别的备份在跑 →
      * 数据有变化(只看文件修改时间,不读内容)。全部满足才另开低优先级线程备份一次(不含词库包)。
      * 成功后 24 小时内不再备份;失败 6 小时后再试;没有变化 6 小时后再看一眼。没有定时器,只在键盘收起时检查。
      */
@@ -410,7 +393,6 @@ object BackupManager {
             if (now < BackupConfig.nextAutoAt(app)) return
             if (!BackupConfig.hasDav(app)) return
             if (running.get()) return
-            if (lowPower(app)) return
             val sig = BackupScope.signature(filesDir(app), prefsDir(app))
             if (sig == 0L || BackupConfig.lastOk(app, BackupConfig.CLOUD) >= sig) {
                 BackupConfig.setNextAutoAt(app, now + RECHECK_MS)

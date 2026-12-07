@@ -320,7 +320,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         invalidate()
     }
 
-    /** 每次开始输入时调用:让覆盖层重读一次「系统有没有关动画 / 是不是省电模式」。 */
+    /** 每次开始输入时调用:让覆盖层重读一次「系统有没有关动画」。 */
     fun refreshMotion() {
         bubbleHost?.refreshMotion()
     }

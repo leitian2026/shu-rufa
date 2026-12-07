@@ -161,7 +161,6 @@ class PinyinEngine(
         val m = fuzzyMask
         if (m == 0 || fuzzyIdx?.mask == m) return null
         if (fuzzyFailed) return "模糊音没生效:索引建立失败(内存不足)"
-        if (lowPower) return "模糊音没生效:系统省电模式下关闭"
         return "模糊音索引建立中…"
     }
 
@@ -201,7 +200,7 @@ class PinyinEngine(
         }
         val cur = fuzzyIdx
         if (cur != null && cur.mask == mask) return cur
-        if (!fuzzyFailed && !lowPower && !fuzzyBuilding.get()) {
+        if (!fuzzyFailed && !fuzzyBuilding.get()) {
             Thread {
                 // Thread.MIN_PRIORITY 在安卓上基本不起作用;这个索引现在不急着用(建好之前查询照常不用模糊音),放到后台 cgroup 去建
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
@@ -269,9 +268,6 @@ class PinyinEngine(
         set(v) {
             field = v.coerceIn(MIN_CANDIDATES, MAX_CANDIDATES)
         }
-
-    /** 系统开着省电模式:不查多种整句、不拼模糊音整句、拼错容错不拼整句、不在后台建模糊音索引。 */
-    @Volatile var lowPower: Boolean = false
 
     private fun cancelled(): Boolean = stale?.invoke() == true
 
@@ -407,7 +403,7 @@ class PinyinEngine(
     /** 提前建好模糊音索引(在后台线程调用,开着模糊音时才建),第一次输入就不用等。 */
     fun prepareFuzzy() {
         val m = fuzzyMask
-        if (m != 0 && !fuzzyFailed && !lowPower && fuzzyIdx?.mask != m) buildFuzzy(m)
+        if (m != 0 && !fuzzyFailed && fuzzyIdx?.mask != m) buildFuzzy(m)
     }
     internal val compactIds: IntArray
     private val initialKeys: Array<String>
@@ -481,8 +477,8 @@ class PinyinEngine(
         }
         val rests = Array(size) { texts[bestId[it]].substring(prefix.length) }
         // 有搭配模型:候选池(词频前 48)里非「我打过的」按 搭配分 + 词频 重新排序——「今天」后面更常接的词排前面,而不只是词频高的;
-        // 我打过的词仍然排在最前面,顺序不变。没有搭配模型 / 省电模式:和以前完全一样
-        val gp = if (lowPower) null else gramPack
+        // 我打过的词仍然排在最前面,顺序不变。没有搭配模型:和以前完全一样
+        val gp = gramPack
         val order: List<Int> = if (gp == null || size < 2) {
             (0 until size).toList()
         } else {
@@ -533,11 +529,11 @@ class PinyinEngine(
     /**
      * 联想:key(刚上屏的词)后面最可能接的单个字。用搭配模型直接查「key 末尾 1~2 个字 + 常用字」的搭配分,取分高的前 max 个——
      * 比如「吃饭」→ 了、吗、没……,不要求词库里正好有「吃饭了」这个词条。
-     * 没有搭配模型、省电模式、搭配分都很低时返回空列表。查询是内存映射上的只读,结果有缓存;调用方放在后台线程。
+     * 没有搭配模型、搭配分都很低时返回空列表。查询是内存映射上的只读,结果有缓存;调用方放在后台线程。
      */
     fun predictNext(key: String, max: Int): List<String> {
         val gp = gramPack ?: return emptyList()
-        if (lowPower || key.isEmpty() || max <= 0) return emptyList()
+        if (key.isEmpty() || max <= 0) return emptyList()
         synchronized(predictCache) { predictCache[key]?.let { return if (it.size > max) it.subList(0, max) else it } }
         val n = key.length
         val t1 = key.substring(n - 1)
@@ -736,11 +732,11 @@ class PinyinEngine(
      * 高出门槛才采用。采用了就记进 [typoFix],预览行最左边出现「是不是 nihao」,点一下才换;**不往候选列表里加任何东西,
      * 所以候选的先后、位置都不会因为它变**(以前是插在第二位,后面的候选会往后挪一格,看起来像在跳)。
      * 返回有没有采用(有就让键盘刷新一次提示)。
-     * 不做的情况:关着、省电模式、有分词符或非字母、少于 5 个或多于 20 个字母、最后一个音节还没打完(还在打字)、原写法没法打分。
+     * 不做的情况:关着、有分词符或非字母、少于 5 个或多于 20 个字母、最后一个音节还没打完(还在打字)、原写法没法打分。
      * 手指落点偏向(leanHint)印证的写法门槛更低。
      */
     fun nearFix(code: String): Boolean {
-        if (!nearKeyOn || lowPower) return false
+        if (!nearKeyOn) return false
         val p = code.lowercase()
         if (p.length < NEAR_MIN || p.length > NEAR_MAX) return false
         for (ch in p) if (ch !in 'a'..'z') return false
@@ -829,7 +825,7 @@ class PinyinEngine(
         val fi = if (cuts.isEmpty()) fuzzyIndex() else null
         val seg: IntArray? by lazy { Syllabary.segment(p) }   // 音节切分最多算一次(模糊音、混拼都要用)
         val cn = if (fi != null) Fuzzy.canon(p, fi.mask, seg) else null
-        // 我造的词的模糊音:不靠大索引(只有几千个词,按需折叠一份),所以索引还在建、省电模式下也能用
+        // 我造的词的模糊音:不靠大索引(只有几千个词,按需折叠一份),所以索引还在建时也能用
         val fm = if (cuts.isEmpty()) fuzzyMask else 0
         val ucn = if (uw != null && fm != 0) Fuzzy.canon(p, fm, seg) else null
         val uwf = if (ucn != null) uw?.folded(fm) else null
@@ -837,8 +833,6 @@ class PinyinEngine(
             val whole = rawConsumed(raw, p.length, p.length)
             for (t in uwf.exactSkip(ucn.canon, p)) if (seen.add(t)) out.add(Candidate(t, whole))
         }
-        val low = lowPower
-
         val end0 = p + '\u0000'
         val endF = p + '\uffff'
         // 开着模糊音时给模糊匹配的词留位置:常见音节(zi / si …)精确匹配的词就能塞满候选上限,不留的话模糊的词永远排不进来
@@ -866,15 +860,14 @@ class PinyinEngine(
         // 整句:把拼音切成几个词拼成整句(最多 3 句,歧义切分各给一句;模糊音下再加最多 2 句)。
         // 整串不是一个词时放在最前面;整串本来就是词时(输入够长才查)放在这些词后面,只给 2 句
         var sentenceDone = false
-        // 省电模式不用搭配模型(它让整句多算几倍),别的时候照常用
-        sentence.setGram(if (low) null else gramPack)
+        sentence.setGram(gramPack)
         val sents = ArrayList<SentenceDecoder.Result>()
-        if (p.length >= SENTENCE_MIN && (!hadExact || (!low && p.length >= SENTENCE_MIN_EXACT)) && !cancelled()) {
-            // 省电模式只要最好的一句;相邻的词用我的「词接词」记录加分
-            sents.addAll(sentence.decodeTop(p, cutsArr, lu, ctx, if (low) 1 else SENTENCE_K, uw, chain))
+        if (p.length >= SENTENCE_MIN && (!hadExact || p.length >= SENTENCE_MIN_EXACT) && !cancelled()) {
+            // 相邻的词用我的「词接词」记录加分
+            sents.addAll(sentence.decodeTop(p, cutsArr, lu, ctx, SENTENCE_K, uw, chain))
         }
         val nExactSents = sents.size
-        if (!low && fi != null && cn != null && p.length >= SENTENCE_MIN && !cancelled()) {
+        if (fi != null && cn != null && p.length >= SENTENCE_MIN && !cancelled()) {
             sents.addAll(sentence.decodeFuzzyTop(p, cn, fi.keys, fi.ids, lu, ctx, 2, chain, uw?.folded(fi.mask)))
         }
         if (sents.size > nExactSents && nExactSents > 0) {
@@ -946,7 +939,7 @@ class PinyinEngine(
                     }
                 }
                 // 整串不是一个词:改完后拼整句(最多试几个写法,整句比查词贵)
-                if (ids.isEmpty() && !low && p.length >= SENTENCE_MIN && sentTried < TYPO_SENT && !cancelled()) {
+                if (ids.isEmpty() && p.length >= SENTENCE_MIN && sentTried < TYPO_SENT && !cancelled()) {
                     sentTried++
                     val s = sentence.decode(v, null, lu, ctx)
                     if (s != null && s.letters == v.length && seen.add(s.text)) {
@@ -957,9 +950,9 @@ class PinyinEngine(
                 }
             }
             // 给键盘的「是不是 xxx」提示:先在词库里找整体最接近的词(可以改好几处,按输入长度放宽,
-            // 写反 / 按错相邻键比多打漏打更像手滑);找不到再用上面改一处查到的写法。省电模式不做
+            // 写反 / 按错相邻键比多打漏打更像手滑);找不到再用上面改一处查到的写法
             var fixKey: String? = null
-            if (!low && !cancelled()) {
+            if (!cancelled()) {
                 val k = minOf(FUZZ_MAX_EDITS, maxOf(1, p.length / 3))
                 if (p.length <= FUZZ_MAX_LEN) fixKey = FuzzyKey.find(p, compactKeys, compactIds, freqs, k * 3) { cancelled() }
                 // 整串对不上哪个词(一句话、好几处错):整串切成音节,每个音节允许几处错,结果一定是合法拼音。
