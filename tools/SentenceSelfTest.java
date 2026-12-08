@@ -105,7 +105,7 @@ public class SentenceSelfTest {
         r = d.decode("xianzai", new int[] {2, 4}, null, null);
         check(r != null && r.text.equals("西安在"), "分词符 xi'an'zai → " + SentenceDecoder.show(r));
 
-        // 我打过的词影响选择:天气(4500+音节加分) 默认赢过 天+气;把 天、气 都打过之后反过来
+        // 我打过的词影响选择:天气(4500+音节加分) 默认赢过 天+气;把 天、气 都各打过两次之后反过来
         r = d.decode("tianqihenhao", null, null, null);
         check(r.words[0].equals("天气"), "默认 天气 是一个词");
         File f = Files.createTempDirectory("senttest").toFile();
@@ -113,8 +113,16 @@ public class SentenceSelfTest {
         u.learn("tian", "天");
         u.learn("qi", "气");
         u.learn("tian", "天");
+        u.learn("qi", "气");
         r = d.decode("tianqihenhao", null, u, null);
         check(r.words.length == 4 && r.words[0].equals("天") && r.words[1].equals("气"), "我常单打 天 气 → " + SentenceDecoder.show(r));
+
+        // 各只打过一次:整句里只加一半分,天气 还是赢(选错一次不会一直排在前面)
+        UserFreq u1 = new UserFreq(new File(f, "p1.txt"));
+        u1.learn("tian", "天");
+        u1.learn("qi", "气");
+        r = d.decode("tianqihenhao", null, u1, null);
+        check(r.words[0].equals("天气"), "各打一次 天 气 → 仍是 天气:" + SentenceDecoder.show(r));
 
         // 接词习惯:同音的 是/事,上一个词后面我常接 事 → 第一个词用 事
         r = d.decode("shiqu", null, null, null);
@@ -186,6 +194,20 @@ public class SentenceSelfTest {
         d.setGram(null);
         gq = d.decodeTop("qushi", null, null, null, 3);
         check(!gq.isEmpty() && gq.get(0).text.equals("去是"), "去掉搭配模型后恢复词频结果 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
+
+        // 句子第一个词也和「上一次上屏的词」(prev)查搭配:他 + 事 有搭配,所以 shiqu 的第一个词用 事 而不是 是
+        Map<String, Integer> gp2 = new HashMap<>();
+        gp2.put("他事", 150000);
+        d.setGram(GramPack.wrap(GramPack.build(gp2)));
+        gq = d.decodeTop("shiqu", null, null, null, 3, null, null, "他");
+        check(!gq.isEmpty() && gq.get(0).words[0].equals("事"), "上一个词 他 + 搭配 他事 → 第一个词用 事 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
+        gq = d.decodeTop("shiqu", null, null, null, 3, null, null, null);
+        check(!gq.isEmpty() && gq.get(0).words[0].equals("是"), "没有上一个词时第一个词不变 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
+        gq = d.decodeTop("shiqu", null, null, null, 3, null, null, "我们");
+        check(!gq.isEmpty() && gq.get(0).words[0].equals("是"), "上一个词和第一个词没有搭配时不变 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
+        d.setGram(null);
+        gq = d.decodeTop("shiqu", null, null, null, 3, null, null, "他");
+        check(!gq.isEmpty() && gq.get(0).words[0].equals("是"), "没有搭配模型时 prev 不起作用 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
 
         // ---------------- 混拼
         r = d.decodeMixed("zgren", null, null, null);

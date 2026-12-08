@@ -535,37 +535,27 @@ class PinyinEngine(
         val gp = gramPack ?: return emptyList()
         if (key.isEmpty() || max <= 0) return emptyList()
         synchronized(predictCache) { predictCache[key]?.let { return if (it.size > max) it.subList(0, max) else it } }
-        val n = key.length
-        val t1 = key.substring(n - 1)
-        val t2 = if (n >= 2) key.substring(n - 2) else null
-        val chars = commonChars
-        val sb = StringBuilder(8)
-        val hitIdx = IntArray(chars.size)
-        val hitScore = IntArray(chars.size)
-        var hits = 0
-        for (i in chars.indices) {
-            sb.setLength(0)
-            sb.append(t1).append(chars[i])
-            var v = gp.lookup(sb)
-            if (t2 != null) {
-                sb.setLength(0)
-                sb.append(t2).append(chars[i])
-                val v2 = gp.lookup(sb)
-                if (v2 > v) v = v2
-            }
-            if (v > PRED_FLOOR) {
-                hitIdx[hits] = i
-                hitScore[hits] = v
-                hits++
-            }
-        }
-        val order = (0 until hits).sortedWith(compareBy({ -hitScore[it] }, { hitIdx[it] }))
-        val res = ArrayList<String>(PRED_KEEP)
-        for (k in order) {
-            res.add(chars[hitIdx[k]])
-            if (res.size >= PRED_KEEP) break
-        }
+        val res = Assoc.nextChars(gp, key, commonChars, PRED_FLOOR, PRED_KEEP)
         synchronized(predictCache) { predictCache[key] = res }
+        return if (res.size > max) res.subList(0, max) else res
+    }
+
+    // 预测「下一个词」的小缓存(按上屏的词),和 predictCache 一样
+    private val predictWordsCache = object : LinkedHashMap<String, List<String>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > 64
+    }
+
+    /**
+     * 联想:key(刚上屏的词)后面最可能接的整个词(2~4 个字),比如「吃」→ 苹果。
+     * 先取 predictNext 预测出的前 PRED_WORD_FIRSTS 个字,再在词库里找以它们开头的词,用搭配分排序(见 Assoc.nextWords);
+     * 没有搭配模型、没有搭配分时返回空列表。结果有缓存;调用方放在后台线程。
+     */
+    fun predictWords(key: String, max: Int): List<String> {
+        val gp = gramPack ?: return emptyList()
+        if (key.isEmpty() || max <= 0) return emptyList()
+        synchronized(predictWordsCache) { predictWordsCache[key]?.let { return if (it.size > max) it.subList(0, max) else it } }
+        val res = Assoc.nextWords(gp, key, predictNext(key, PRED_KEEP), PRED_WORD_FIRSTS, textKeys, textOrder, texts, freqs, PRED_WORD_POOL, PRED_WORD_KEEP)
+        synchronized(predictWordsCache) { predictWordsCache[key] = res }
         return if (res.size > max) res.subList(0, max) else res
     }
 
@@ -753,9 +743,9 @@ class PinyinEngine(
             if (old != null) return old
             var b = Double.NaN
             val ids = top(compactKeys, compactIds, v, v + '\u0000', emptyList(), ctx, v)
-            if (ids.isNotEmpty()) b = sentence.exactScore(ids[0], lu, ctx)
+            if (ids.isNotEmpty()) b = sentence.exactScore(ids[0], lu, ctx, prev)
             if (v.length >= SENTENCE_MIN && !cancelled()) {
-                val s = sentence.decodeTop(v, null, lu, ctx, 1, uw, chain).firstOrNull()
+                val s = sentence.decodeTop(v, null, lu, ctx, 1, uw, chain, prev).firstOrNull()
                 if (s != null && s.letters == v.length && (b.isNaN() || s.score > b)) b = s.score
             }
             memo[v] = b
@@ -771,7 +761,7 @@ class PinyinEngine(
             // 粗分:只查词库里有没有这个整词(一次二分,不解码整句),给写法排先后用
             override fun quick(variant: String): Double {
                 val ids = top(compactKeys, compactIds, variant, variant + '\u0000', emptyList(), ctx, variant)
-                return if (ids.isEmpty()) Double.NaN else sentence.exactScore(ids[0], lu, ctx)
+                return if (ids.isEmpty()) Double.NaN else sentence.exactScore(ids[0], lu, ctx, prev)
             }
         }
         val pick = NearKeyFix.choose(
@@ -864,11 +854,11 @@ class PinyinEngine(
         val sents = ArrayList<SentenceDecoder.Result>()
         if (p.length >= SENTENCE_MIN && (!hadExact || p.length >= SENTENCE_MIN_EXACT) && !cancelled()) {
             // 相邻的词用我的「词接词」记录加分
-            sents.addAll(sentence.decodeTop(p, cutsArr, lu, ctx, SENTENCE_K, uw, chain))
+            sents.addAll(sentence.decodeTop(p, cutsArr, lu, ctx, SENTENCE_K, uw, chain, prev))
         }
         val nExactSents = sents.size
         if (fi != null && cn != null && p.length >= SENTENCE_MIN && !cancelled()) {
-            sents.addAll(sentence.decodeFuzzyTop(p, cn, fi.keys, fi.ids, lu, ctx, 2, chain, uw?.folded(fi.mask)))
+            sents.addAll(sentence.decodeFuzzyTop(p, cn, fi.keys, fi.ids, lu, ctx, 2, chain, uw?.folded(fi.mask), prev))
         }
         if (sents.size > nExactSents && nExactSents > 0) {
             // 模糊音整句和精确整句按分数一起排(同分时精确的在前:排序是稳定的)。模糊整句里写错的词已经逐个扣过分了,
@@ -1107,6 +1097,9 @@ class PinyinEngine(
         const val PRED_CHARS = 1500        // 「下一个字」预测只在最常用的这些字里挑
         const val PRED_KEEP = 8            // 每个词最多缓存几个预测
         const val PRED_FLOOR = 80          // 搭配字节值要超过它才算(= GramPack 的 SCORE_FLOOR × 10,低于它的搭配分是 0)
+        const val PRED_WORD_FIRSTS = 4     // 「下一个词」只在预测出的前几个字里展开
+        const val PRED_WORD_POOL = 48      // 每个字只看词频前这么多个以它开头的词
+        const val PRED_WORD_KEEP = 6       // 每个词最多缓存几个预测的词
     }
 }
 

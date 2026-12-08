@@ -2577,13 +2577,16 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
                 val eng = pinyinEngine as? PinyinEngine
                 // 搭配模型预测的「下一个字」和词库补全(已按搭配分排过序)
                 val preds: List<String> = eng?.predictNext(key, 6) ?: emptyList()
+                // 搭配模型预测的「下一个词」(吃 → 苹果)
+                val words: List<String> = eng?.predictWords(key, 4) ?: emptyList()
                 val fol: List<String> = eng?.followers(key, 12) ?: emptyList()
                 // 混排:我最近接过的前 2 个先放(只学过一两次的接词不会把更可能的挤掉),
-                // 然后「预测字」和「词库补全」交替,最后是我剩下的接词
+                // 然后「预测字」「预测词」「词库补全」交替,最后是我剩下的接词
                 for (i in 0 until minOf(2, chain.size)) if (seen.add(chain[i])) list.add(Candidate(chain[i], 0, 2))
-                val n = maxOf(preds.size, fol.size)
+                val n = maxOf(preds.size, words.size, fol.size)
                 for (i in 0 until n) {
                     if (i < preds.size && seen.add(preds[i])) list.add(Candidate(preds[i], 0, 2))
+                    if (i < words.size && seen.add(words[i])) list.add(Candidate(words[i], 0, 2))
                     if (i < fol.size && seen.add(fol[i])) list.add(Candidate(fol[i], 0, 2))
                 }
                 for (i in 2 until chain.size) if (seen.add(chain[i])) list.add(Candidate(chain[i], 0, 2))

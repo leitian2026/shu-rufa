@@ -48,6 +48,7 @@ public final class SentenceDecoder {
     private static final int MAX_WORD_LETTERS = 24;   // 单个词的拼音连写最长
     private static final double SYL_BONUS = 1.0;      // 词里每多一个音节加的分
     private static final double USER_BONUS = 3.0;     // 我打过的词
+    private static final double USER_BONUS_ONCE = 1.5; // 同一段拼音下,最近 WINDOW 次选择里这个词不到两次:只加一半,选两次以上才加满(选错一次不会一直排前面)
     private static final double CTX_BONUS = 2.0;      // 我常接在上一个词后面的词(只给第一个词)
     private static final double CHAIN_BONUS = 1.5;    // 整句里,后一个词是我常接在前一个词后面的
     private static final double GRAM_WEIGHT = 0.4;    // 搭配模型(GramPack)给相邻两个词的分,乘上这个权重再加进整句分
@@ -128,15 +129,39 @@ public final class SentenceDecoder {
     }
 
     private double wordScore(int id, UserFreq user, Map<String, Long> ctx, boolean first) {
+        return wordScore(id, user, ctx, first, null);
+    }
+
+    /** 这段拼音下,最近几次选择里这个词出现了几次。 */
+    private static int recentCount(UserFreq u, String code, String text) {
+        String[] w = u.recent(code);
+        int c = 0;
+        if (w != null) {
+            for (String t : w) if (t.equals(text)) c++;
+        }
+        return c;
+    }
+
+    /** code:这个词在句子里对应的那段拼音;不知道就传 null(按「选过」加满分)。 */
+    private double wordScore(int id, UserFreq user, Map<String, Long> ctx, boolean first, String code) {
         double s = Math.log(Math.max(freqs[id], 1)) - logTotal + SYL_BONUS * (sylStart[id + 1] - sylStart[id] - 1);
-        if (user != null && UserFreq.textRank(user, texts[id]) != 0L) s += USER_BONUS;
+        if (user != null && UserFreq.textRank(user, texts[id]) != 0L) {
+            s += code != null && recentCount(user, code, texts[id]) < 2 ? USER_BONUS_ONCE : USER_BONUS;
+        }
         if (first && ctx != null && ctx.containsKey(texts[id])) s += CTX_BONUS;
         return s;
     }
 
     /** 词库里整个词 id 作为一个词时的分数(和整句里每个词的分数同一把尺子);整串本来就是词时,拿它和整句比。 */
     public double exactScore(int id, UserFreq user, Map<String, Long> ctx) {
-        return wordScore(id, user, ctx, true);
+        return exactScore(id, user, ctx, null);
+    }
+
+    /** 同上;prev 是上一次上屏的中文词(没有就 null),有搭配模型时和整句里第一个词一样,加上它们的搭配分。 */
+    public double exactScore(int id, UserFreq user, Map<String, Long> ctx, String prev) {
+        double s = wordScore(id, user, ctx, true, compact[id]);
+        if (prev != null && gram != null) s += GRAM_WEIGHT * gram.pairScore(prev, texts[id]);
+        return s;
     }
 
     private static final java.util.List<Result> EMPTY = java.util.Collections.emptyList();
@@ -172,6 +197,12 @@ public final class SentenceDecoder {
      */
     public java.util.List<Result> decodeTop(String p, int[] cuts, UserFreq user, Map<String, Long> ctx, int k,
                                             UserWords.Snapshot sn, UserChain chain) {
+        return decodeTop(p, cuts, user, ctx, k, sn, chain, null);
+    }
+
+    /** 同上;prev 是上一次上屏的中文词(没有就 null):有搭配模型时,句子第一个词也和它查搭配分。 */
+    public java.util.List<Result> decodeTop(String p, int[] cuts, UserFreq user, Map<String, Long> ctx, int k,
+                                            UserWords.Snapshot sn, UserChain chain, String prev) {
         int n = p.length();
         if (n < MIN_LETTERS || n > MAX_LETTERS) return EMPTY;
         if (cuts != null && cuts.length == 0) cuts = null;
@@ -196,7 +227,7 @@ public final class SentenceDecoder {
             }
         }
         if (end < 0) return EMPTY;
-        return core(p, cuts, user, ctx, k, keys, ids, pre, end, false, null, p, sn, chain);
+        return core(p, cuts, user, ctx, k, keys, ids, pre, end, false, null, p, sn, chain, prev);
     }
 
     /**
@@ -226,6 +257,13 @@ public final class SentenceDecoder {
     public java.util.List<Result> decodeFuzzyTop(String orig, Fuzzy.Canon cn, String[] fKeys, int[] fIds,
                                                  UserFreq user, Map<String, Long> ctx, int k, UserChain chain,
                                                  UserWords.Snapshot sn) {
+        return decodeFuzzyTop(orig, cn, fKeys, fIds, user, ctx, k, chain, sn, null);
+    }
+
+    /** 同上;prev 是上一次上屏的中文词(没有就 null),用法同 decodeTop。 */
+    public java.util.List<Result> decodeFuzzyTop(String orig, Fuzzy.Canon cn, String[] fKeys, int[] fIds,
+                                                 UserFreq user, Map<String, Long> ctx, int k, UserChain chain,
+                                                 UserWords.Snapshot sn, String prev) {
         if (cn == null || !cn.tailComplete) return EMPTY;
         int on = orig.length();
         if (on < MIN_LETTERS || on > MAX_LETTERS) return EMPTY;
@@ -240,7 +278,7 @@ public final class SentenceDecoder {
             pre[cn.canonEnds[m]] = true;
             posMap[cn.canonEnds[m]] = cn.origEnds[m];
         }
-        return core(q, null, user, ctx, k, fKeys, fIds, pre, n, true, posMap, orig, sn, chain);
+        return core(q, null, user, ctx, k, fKeys, fIds, pre, n, true, posMap, orig, sn, chain, prev);
     }
 
     /** 把 (id, 分) 放进这条边的前 per 名里,返回现在有几个。 */
@@ -305,7 +343,7 @@ public final class SentenceDecoder {
      */
     private java.util.List<Result> core(String q, int[] cuts, UserFreq user, Map<String, Long> ctx, int k,
                                         String[] kArr, int[] iArr, boolean[] pre, int end, boolean fullOnly,
-                                        int[] posMap, String orig, UserWords.Snapshot sn, UserChain chain) {
+                                        int[] posMap, String orig, UserWords.Snapshot sn, UserChain chain, String prev0) {
         int n = q.length();
         final int base = texts.length;   // 编号 >= base 的是我自己造的词(sn 里的第 id-base 个)
         int want = Math.max(k, 1);
@@ -351,7 +389,7 @@ public final class SentenceDecoder {
                     for (int x = lo; x < hi; x++) {
                         int id = iArr[x];
                         if (!cutsOk(id, cuts, i, j)) continue;
-                        double ws = wordScore(id, user, ctx, i == 0);
+                        double ws = wordScore(id, user, ctx, i == 0, typed != null ? typed : sub);
                         if (typed != null && !compact[id].equals(typed)) ws -= FUZZY_WORD_PENALTY;
                         ec = offer(eid, esc, ec, per, id, ws);
                     }
@@ -370,7 +408,10 @@ public final class SentenceDecoder {
                     // 这条路径上一个词的「后面我常接什么」(只在有记录时才有;每个上一个词只查一次)
                     Map<String, Long> row = null;
                     String prevText = null;
-                    if ((chain != null || gp != null) && i > 0) {
+                    if (i == 0) {
+                        // 句子第一个词:和上一次上屏的词查搭配分(「词接词」已经在词分里用 ctx 算过了)
+                        prevText = gp == null ? null : prev0;
+                    } else if (chain != null || gp != null) {
                         prevText = wd[i][r] < base ? texts[wd[i][r]] : sn.texts[wd[i][r] - base];
                         if (chain != null) {
                             row = rows.get(prevText);
