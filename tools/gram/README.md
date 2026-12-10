@@ -18,7 +18,7 @@
    javac -encoding UTF-8 -d /tmp/gp app/src/main/java/com/example/myime/GramPack.java tools/BuildGramPack.java
    java -Xmx3g -Dfile.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp /tmp/gp BuildGramPack k5000.tsv gram.bin
    ```
-5. **评测**(可选):`EvalGram.java` 用真实的 `SentenceDecoder` + `lex.tsv` 在 `eval_gold.tsv`(300 句「句子<Tab>拼音」)上比较有无搭配模型的首选正确率:
+5. **评测**(可选):`EvalGram.java` 用真实的 `SentenceDecoder` + `lex.tsv` 在 `eval_gold.tsv`(1200 句「句子<Tab>拼音」,分成 `eval_dev.tsv` 800 句和 `eval_val.tsv` 400 句)上比较有无搭配模型的首选正确率:
    ```
    D=app/src/main/java/com/example/myime
    javac -encoding UTF-8 -d /tmp/ev $D/{GramPack,Syllabary,SafeFile,LearnShare,UserFreq,UserChain,UserWords,UserChars,Fuzzy,SentenceDecoder}.java \
@@ -26,6 +26,8 @@
    java -Xmx3g -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp /tmp/ev EvalGram lex.tsv tools/gram/eval_gold.tsv gram.bin
    ```
 
+
+   **怎么用 dev / val**:`eval_gold.tsv` 是全部 1200 句,`eval_dev.tsv`(800)和 `eval_val.tsv`(400)是它按类别均匀切开的两半(同音易混、口语、购物出行、工作、技术、学习、健康、新闻、人名地名、数字时间、长句、多音字各一份)。选参数(比如抽取词数 K、要不要丢超过 4 个字的键)只看 `eval_dev.tsv`;选定以后再在 `eval_val.tsv` 上跑**一次**确认,不要拿 val 反复调。两个文件没有重叠。
 6. **联想评测**(可选):`EvalAssoc.java` 用和手机上同一份逻辑(`Assoc.nextChars` / `Assoc.nextWords`),拿 `eval_gold.tsv` 的句子按词库切词,在每个相邻两个词的边界上统计「后一个词有没有出现在联想里」(下一个字的第 1 / 前 3 / 前 6 个命中率,下一个词的前 4 个命中率)。不含「词库补全」和「我自己的接词记录」。常数(1500 个常用字、下限 80、前 4 个字展开、每个字看前 48 个词)要和 `Engine.kt` 里的保持一致:
    ```
    D=app/src/main/java/com/example/myime
@@ -38,4 +40,4 @@
 
 - 搭配分不是概率:原始值随字串长度上升,不能直接当条件概率用,所以 `SentenceDecoder` 里用「字节值 / 10 − 8」再乘一个权重。
 - 只按值高低剪枝会变差(低值的搭配同样有用),也不要随机丢条目;按词频名次限定词表是目前验证过有效的剪法。
-- 评测句子是自己写的、只有 300 句(原来 88 句,后补 212 句,每句不超过 48 个字母,多音字读音逐个核对过),调参容易过拟合,权重 0.4 附近很平,不要在这上面精调。
+- 评测句子是自己写的、共 1200 句(每句不超过 48 个字母,多音字读音逐个核对过),调参容易过拟合,权重 0.4 附近很平,不要在这上面精调。

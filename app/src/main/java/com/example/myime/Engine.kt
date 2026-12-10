@@ -136,6 +136,12 @@ class PinyinEngine(
             if (sentenceLazy.isInitialized()) sentenceLazy.value.setGram(v)
         }
 
+    /**
+     * 联想用的「上一个词 → 下一个词 / 下一个字」小表(assets 里的 assoc.bin,从 Sunpinyin 语言模型预先算好)。
+     * 有它,predictNext / predictWords 直接查表;没有(加载失败)才退回用搭配模型现场试探。
+     */
+    @Volatile var assocPack: AssocPack? = null
+
     // 整句输入:第一次要用时才建(只算一个总词频),不输长句就不占任何东西
     private val sentenceLazy = lazy {
         SentenceDecoder(compactKeys, compactIds, texts, freqs, sylLens, sylStart, compactOf, initialKeys, initialIds)
@@ -529,9 +535,11 @@ class PinyinEngine(
     /**
      * 联想:key(刚上屏的词)后面最可能接的单个字。用搭配模型直接查「key 末尾 1~2 个字 + 常用字」的搭配分,取分高的前 max 个——
      * 比如「吃饭」→ 了、吗、没……,不要求词库里正好有「吃饭了」这个词条。
-     * 没有搭配模型、搭配分都很低时返回空列表。查询是内存映射上的只读,结果有缓存;调用方放在后台线程。
+     * 有联想小表(assocPack)就直接查表(一次二分查找);没有才这样现场试探——没有搭配模型、搭配分都很低时返回空列表。
+     * 试探是内存映射上的只读,结果有缓存;调用方放在后台线程。
      */
     fun predictNext(key: String, max: Int): List<String> {
+        assocPack?.let { return it.nextChars(key, max) }
         val gp = gramPack ?: return emptyList()
         if (key.isEmpty() || max <= 0) return emptyList()
         synchronized(predictCache) { predictCache[key]?.let { return if (it.size > max) it.subList(0, max) else it } }
@@ -551,6 +559,7 @@ class PinyinEngine(
      * 没有搭配模型、没有搭配分时返回空列表。结果有缓存;调用方放在后台线程。
      */
     fun predictWords(key: String, max: Int): List<String> {
+        assocPack?.let { return it.nextWords(key, max) }
         val gp = gramPack ?: return emptyList()
         if (key.isEmpty() || max <= 0) return emptyList()
         synchronized(predictWordsCache) { predictWordsCache[key]?.let { return if (it.size > max) it.subList(0, max) else it } }
@@ -1376,6 +1385,7 @@ object DictLoader {
         val e = loadPinyinCore(context)
         (e as? PinyinEngine)?.let { pe ->
             pe.gramPack = loadGram(context)
+            pe.assocPack = loadAssoc(context)
             val src = userFile(context, DictStore.PINYIN_FILE)
             if (src != null) {
                 val app = context.applicationContext
@@ -1386,6 +1396,22 @@ object DictLoader {
             }
         }
         return e
+    }
+
+    // assets 里的联想小表(约 5 MB)进程里只读一次,换引擎(改设置、换词库)时沿用
+    @Volatile private var assocCache: AssocPack? = null
+
+    private fun loadAssoc(context: Context): AssocPack? {
+        assocCache?.let { return it }
+        return try {
+            ErrorHint.clear("assoc")
+            val bytes = context.assets.open("assoc.bin").use { it.readBytes() }
+            AssocPack.open(bytes).also { assocCache = it }
+        } catch (e: Throwable) {
+            AppLog.w(TAG, "load assoc failed", e)
+            ErrorHint.set("assoc", ErrorHint.of("联想数据加载失败(联想只用词库补全)", e))
+            null
+        }
     }
 
     // 文件没变(路径 + 大小 + 修改时间)就沿用上次映射好的,不重复映射

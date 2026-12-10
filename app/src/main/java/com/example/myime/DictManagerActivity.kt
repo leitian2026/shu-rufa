@@ -95,6 +95,10 @@ class DictManagerActivity : Activity() {
                 "装了以后,长句拼音里 在建/再见、的/得 这类同音词会按上下文选对。没有默认下载地址," +
                 "请点「从本地导入」选手机上的 gram.bin(zip 也行),或在「自定义来源」填 gram.bin 的地址。",
         )
+        // 自带的联想数据:不用装,这里只写来源(CC BY-SA 3.0 要求署名)
+        val assocCard = settingsCard()
+        assocCard.addView(label("联想数据(自带,不用安装):上一个词 → 下一个词 / 下一个字,约 5 MB。数据来自 Sunpinyin 语言模型(open-gram 项目,CC BY-SA 3.0),预先算好放在 App 里。", 13f, alpha = 0.8f))
+        root.addView(assocCard, cardParams().apply { bottomMargin = dpi(10f) })
 
         // ---- 网络
         root.addView(sectionHeader("网络"))
