@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <fstream>
+#include <algorithm>
 using namespace std;
 
 static uint32_t *U; static uint32_t N;
@@ -57,6 +58,17 @@ static void chars(const string &s, vector<string> &v) {
 
 static unordered_map<string, int> rankOf;   // 多字词 → 名次(1 起)
 static unordered_set<string> funcs;         // 允许单独成段的常用单字
+static unordered_set<string> commonSingles;  // 词频最高的 C 个单字:「上文 3 个字 + 整个词」里上文的字只能是它们
+
+// 原始万象模型的键就是「上文几个字 + 候选词」:上文 3 个字(都是常用单字)+ 名次 ≤ K 的 2~4 字词,
+// 一共 5~7 个字。这样的键不一定能切成「词 + 词」,上面的 segmentable 会漏掉,但解码器按整词去查时要用(见 GramPack.hasContext)。
+static bool longContext(const vector<string> &ch, int K) {
+  int n = ch.size(); if (n < 5 || n > 7) return false;
+  string w; for (int i = 3; i < n; i++) w += ch[i];
+  auto it = rankOf.find(w); if (it == rankOf.end() || it->second > K) return false;
+  for (int i = 0; i < 3; i++) if (!commonSingles.count(ch[i])) return false;
+  return true;
+}
 
 // 能不能切成至少两段:每段是「名次 ≤ K 的多字词」或「常用单字」
 static bool segmentable(const vector<string> &ch, int K) {
@@ -75,8 +87,9 @@ static bool segmentable(const vector<string> &ch, int K) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 5) { fprintf(stderr, "用法: %s 万象.gram lex.tsv K out.tsv\n", argv[0]); return 2; }
+  if (argc < 5) { fprintf(stderr, "用法: %s 万象.gram lex.tsv K out.tsv [C]\n  C:上文 3 个字只取词频最高的 C 个单字(默认 3500)\n", argv[0]); return 2; }
   int K = atoi(argv[3]);
+  int C = argc > 5 ? atoi(argv[5]) : 3500;
   FILE *f = fopen(argv[1], "rb"); if (!f) { perror("gram"); return 1; }
   fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
   unsigned char *buf = (unsigned char *)malloc(sz);
@@ -84,11 +97,14 @@ int main(int argc, char **argv) {
   if (memcmp(buf, "Rime::Grammar/", 14) != 0) { fprintf(stderr, "不是 .gram 文件\n"); return 1; }
   N = *(uint32_t *)(buf + 36); int32_t off = *(int32_t *)(buf + 40); U = (uint32_t *)(buf + 40 + off);
   {
-    ifstream lx(argv[2]); string line;
+    ifstream lx(argv[2]); string line; vector<pair<long long, string>> singles;
     while (getline(lx, line)) {
       size_t t = line.find('\t'); string w = line.substr(0, t); vector<string> c; chars(w, c);
       if (c.size() >= 2) { int r = rankOf.size() + 1; rankOf.emplace(w, r); }
+      else if (c.size() == 1 && t != string::npos) { singles.emplace_back(atoll(line.c_str() + t + 1), w); }
     }
+    sort(singles.begin(), singles.end(), [](const pair<long long, string> &a, const pair<long long, string> &b) { return a.first > b.first; });
+    for (int i = 0; i < (int)singles.size() && i < C; i++) commonSingles.insert(singles[i].second);
   }
   const char *fc[] = {"的","了","是","在","我","你","他","她","它","不","有","和","就","也","都","要","会","这","那","个","吗","呢","吧","啊","着","过","把","被","让","给","到","去","来","说","看","想","为","与","或","及","很","最","更","又","还","能","可","对","从","向","但","而","却","只","才","再","已","没","别","些","们","地","得","之","所","以","如","若","因","于"};
   for (auto s : fc) funcs.insert(s);
@@ -102,7 +118,7 @@ int main(int argc, char **argv) {
       int cn = decode(key, d, tmp);
       if (cn >= 2 && tmp.find('$') == string::npos) {   // '$' 是句尾标记,不要
         chars(tmp, ch);
-        if (segmentable(ch, K)) { kept++; fprintf(out, "%s\t%u\n", tmp.c_str(), value(lf)); }
+        if (segmentable(ch, K) || longContext(ch, K)) { kept++; fprintf(out, "%s\t%u\n", tmp.c_str(), value(lf)); }
       }
     }
     int c = st[d].c, found = 0;

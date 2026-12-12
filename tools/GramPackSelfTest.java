@@ -88,7 +88,17 @@ public class GramPackSelfTest {
         check(diff == 0, "pairScore 与逐个组合 lookup 一致(含缓存命中),不一致 " + diff);
         // 缓存重复命中的速度:同一对词
         check(Math.abs(g.pairScore("我们", "明天") - g.pairScore("我们", "明天")) < 1e-12, "同一对词两次结果相同(缓存)");
-        check(GramPack.MAX_KEY_CHARS == 4, "查询用的键最长 4 个字,打包时更长的丢掉");
+        check(GramPack.MAX_KEY_CHARS == 7 && GramPack.CTX_CHARS == 3 && GramPack.CTX_WORD_MAX == 4,
+              "查询用的键最长 7 个字(上文 3 个字 + 4 字词),打包时更长的丢掉");
+        // 「上文 3 个字 + 整个词」查询:和直接 lookup 同一个键的结果一致,超过键长上限的永远查不到
+        Map<String, Integer> longM = new HashMap<>();
+        longM.put("我们明天去", 160000);          // 3 字上文 + 2 字词
+        longM.put("明天去北京市", 170000);        // 3 字上文 + 3 字词(6 个字)
+        GramPack gl = GramPack.wrap(GramPack.build(longM));
+        check(gl.hasContext("我们明", "天去") == (gl.lookup(new StringBuilder("我们明天去")) > 0)
+              && gl.hasContext("我们明", "天去") && gl.hasContext("明天去", "北京市") && !gl.hasContext("明天去", "北京"),
+              "hasContext 和 lookup 一致:5 个字、6 个字的键都能查到");
+        check(!gl.hasContext("我们明天", "去北京市"), "上文 + 词超过 7 个字 → 查不到");
 
         // 速度:100 万次词对查询
         long t0 = System.nanoTime();

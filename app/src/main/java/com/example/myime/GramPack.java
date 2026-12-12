@@ -40,11 +40,16 @@ public final class GramPack {
     /** 一对词之间的搭配分:值 / 10 再减去这个数,不到 0 的当 0(原始值是 ln(分)×10000,字节值 = 原始值 / 1000)。 */
     public static final double SCORE_FLOOR = 8.0;
     private static final int MAX_SIDE = 2;   // 前一个词取末尾最多几个字、后一个词取开头最多几个字
+    /** 「上文 + 整个词」查询用的上文长度(字)和词最长几个字(原始万象模型的键就是「上文几个字 + 候选词」)。 */
+    public static final int CTX_CHARS = 3;
+    public static final int CTX_WORD_MAX = 4;
     /** 查询时最长会用到几个字的键;更长的搭配永远查不到,打包时直接丢掉(BuildGramPack 用)。 */
-    public static final int MAX_KEY_CHARS = 2 * MAX_SIDE;
+    public static final int MAX_KEY_CHARS = Math.max(2 * MAX_SIDE, CTX_CHARS + CTX_WORD_MAX);
     private static final int PAIR_CACHE = 1 << 13;   // 词对分数缓存的格数(直接映射,不分配对象)
 
     private final ByteBuffer buf;
+    /** 「上文 3 个字 + 整个词」在不在模型里 的小缓存(低 2 位:1 = 没有,2 = 有)。 */
+    private final java.util.concurrent.atomic.AtomicLongArray ctxCache = new java.util.concurrent.atomic.AtomicLongArray(PAIR_CACHE);
     /** 词对 → 最大字节值 的小缓存:打字时每按一个键整句重算一遍,前面的词对大多一样,不用再查文件。 */
     private final java.util.concurrent.atomic.AtomicLongArray pairCache = new java.util.concurrent.atomic.AtomicLongArray(PAIR_CACHE);
     private final int bucketBits;
@@ -182,6 +187,33 @@ public final class GramPack {
         }
         double s = best / 10.0 - SCORE_FLOOR;
         return s > 0 ? s : 0.0;
+    }
+
+    /**
+     * 上文最后 3 个字 ctx3 接着整个词 word(最多 4 个字)这个键在不在模型里。
+     * 原始万象模型的键就是「上文几个字 + 候选词」,上面的 pairScore 只取词的开头 1~2 个字,查不到长词的搭配;这个按整词查。
+     * 不分配内存(哈希一路接着算),结果缓存在小数组里。
+     */
+    public boolean hasContext(CharSequence ctx3, String word) {
+        int nc = ctx3.length();
+        int nw = word.length();
+        if (nc == 0 || nw == 0 || nc + nw > MAX_KEY_CHARS) return false;
+        long h = FNV_OFFSET;
+        for (int i = 0; i < nc; i++) {
+            h ^= ctx3.charAt(i);
+            h *= FNV_PRIME;
+        }
+        for (int i = 0; i < nw; i++) {
+            h ^= word.charAt(i);
+            h *= FNV_PRIME;
+        }
+        long k = mix(h);
+        int slot = (int) (k >>> 32) & (PAIR_CACHE - 1);
+        long e = ctxCache.get(slot);
+        if ((e & 3L) != 0L && (e & ~3L) == (k & ~3L)) return (e & 3L) == 2L;
+        boolean has = lookupHash(k) > 0;
+        ctxCache.lazySet(slot, (k & ~3L) | (has ? 2L : 1L));
+        return has;
     }
 
     /** 没缓存时真的去查:w1 末尾 a 个字接着 w2 开头 b 个字,哈希一路接着算,不拼字符串。 */

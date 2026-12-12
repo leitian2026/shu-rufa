@@ -51,6 +51,7 @@ public final class SentenceDecoder {
     private static final double USER_BONUS_ONCE = 1.5; // 同一段拼音下,最近 WINDOW 次选择里这个词不到两次:只加一半,选两次以上才加满(选错一次不会一直排前面)
     private static final double CTX_BONUS = 2.0;      // 我常接在上一个词后面的词(只给第一个词)
     private static final double CHAIN_BONUS = 1.5;    // 整句里,后一个词是我常接在前一个词后面的
+    private static final double GRAM_CTX_BONUS = 4.0;     // 上文最后 3 个字 + 整个词 在搭配模型里时加的分(只看有没有,不看值;在 1200 句比较集上选的,2~6 之间差别很小)
     private static final double GRAM_WEIGHT = 0.4;    // 搭配模型(GramPack)给相邻两个词的分,乘上这个权重再加进整句分
     private static final int GRAM_CAP = 8;            // 有搭配模型时,每个位置保留几条路径(上一个词不同,搭配分就不同)
     private static final int GRAM_PER = 3;            // 有搭配模型时,每条边保留同音的几个词(的/得/地 都要留着比)
@@ -338,6 +339,25 @@ public final class SentenceDecoder {
     }
 
     /**
+     * 第 r 条路径上、位置 pos 前面最后 GramPack.CTX_CHARS 个字:沿着回溯指针往前拼词,句子开头不够就接上一次上屏的词;
+     * 凑不够就返回 null(不查)。每个位置每条路径只算一次。
+     */
+    private String lastChars(int[][] wd, int[][] fr, int[][] fk, int base, UserWords.Snapshot sn, int pos, int r, String prev0) {
+        String acc = "";
+        int p = pos, rr = r;
+        while (p > 0 && acc.length() < GramPack.CTX_CHARS) {
+            int id = wd[p][rr];
+            acc = (id < base ? texts[id] : sn.texts[id - base]) + acc;
+            int np = fr[p][rr];
+            rr = fk[p][rr];
+            p = np;
+        }
+        if (acc.length() < GramPack.CTX_CHARS && prev0 != null) acc = prev0 + acc;
+        if (acc.length() < GramPack.CTX_CHARS) return null;
+        return acc.substring(acc.length() - GramPack.CTX_CHARS);
+    }
+
+    /**
      * 前 k 好路径的维特比。q 是查词用的字符串(整句时就是输入,模糊音时是折叠后的),
      * pre[i] 表示 i 是音节边界,posMap(只有模糊音用)把 q 的位置换回原输入的位置。
      */
@@ -367,6 +387,12 @@ public final class SentenceDecoder {
 
         for (int i = 0; i < end; i++) {
             if (!pre[i] || cnt[i] == 0) continue;
+            // 每条路径上,这个位置前面最后 3 个字(搭配模型按「上文 3 个字 + 整个词」查);不够 3 个字就是 null
+            String[] tail3 = null;
+            if (gp != null) {
+                tail3 = new String[cnt[i]];
+                for (int r = 0; r < cnt[i]; r++) tail3[r] = lastChars(wd, fr, fk, base, sn, i, r, prev0);
+            }
             int maxJ = Math.min(end, i + MAX_WORD_LETTERS);
             for (int j = i + 1; j <= maxJ; j++) {
                 String sub = q.substring(i, j);
@@ -431,6 +457,10 @@ public final class SentenceDecoder {
                         if (gp != null && prevText != null) {
                             if (t == null) t = eid[m] < base ? texts[eid[m]] : sn.texts[eid[m] - base];
                             add += GRAM_WEIGHT * gp.pairScore(prevText, t);
+                        }
+                        if (gp != null && tail3[r] != null) {
+                            if (t == null) t = eid[m] < base ? texts[eid[m]] : sn.texts[eid[m] - base];
+                            if (gp.hasContext(tail3[r], t)) add += GRAM_CTX_BONUS;
                         }
                         ins(cnt, sc, fr, fk, wd, cap, j, sc[i][r] + add, i, r, eid[m]);
                     }

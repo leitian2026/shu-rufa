@@ -209,6 +209,39 @@ public class SentenceSelfTest {
         gq = d.decodeTop("shiqu", null, null, null, 3, null, null, "他");
         check(!gq.isEmpty() && gq.get(0).words[0].equals("是"), "没有搭配模型时 prev 不起作用 → " + SentenceDecoder.show(gq.isEmpty() ? null : gq.get(0)));
 
+        // 「上文最后 3 个字 + 整个词」:原始万象模型的键就是这样的(上文几个字 + 候选词),有这个键就加分
+        Map<String, Integer> gp3 = new HashMap<>();
+        gp3.put("明天去事", 150000);          // 4 个字:上文「明天去」+ 单字词「事」
+        gp3.put("明天去中国人", 150000);      // 6 个字:上文「明天去」+ 3 字词「中国人」
+        GramPack g3 = GramPack.wrap(GramPack.build(gp3));
+        check(g3.hasContext("明天去", "事") && g3.hasContext("明天去", "中国人"), "hasContext:键在模型里 → true");
+        check(!g3.hasContext("明天去", "是") && !g3.hasContext("今天去", "事"), "hasContext:键不在 → false");
+        check(!g3.hasContext("明天去", "") && !g3.hasContext("", "事") && !g3.hasContext("明天去", "中国人民"), "hasContext:空串、超过键长上限 → false");
+        check(g3.hasContext("明天去", "事") && g3.hasContext("明天去", "事"), "hasContext:第二次(走缓存)结果一样");
+        d.setGram(null);
+        r = d.decode("womenmingtianqushi", null, null, null);
+        check(r != null && r.words[r.words.length - 1].equals("是"), "没有搭配模型:最后一个词默认是 是 → " + SentenceDecoder.show(r));
+        d.setGram(g3);
+        r = d.decode("womenmingtianqushi", null, null, null);
+        check(r != null && r.words[r.words.length - 1].equals("事"), "上文最后 3 个字「明天去」+ 事 在模型里 → 最后一个词用 事 → " + SentenceDecoder.show(r));
+        // 6 个字的键:用一个「中国人」词频很低、默认会拆成 中国 + 人 的小词库
+        SentenceDecoder d2 = build(new String[]{"我们\two men\t5000", "明天\tming tian\t4000", "去\tqu\t9000",
+            "中国\tzhong guo\t8000", "人\tren\t9000", "中国人\tzhong guo ren\t300"});
+        r = d2.decode("womenmingtianquzhongguoren", null, null, null);
+        String defLong = SentenceDecoder.show(r);
+        check(r != null && !r.words[r.words.length - 1].equals("中国人"), "没有搭配模型:默认拆成 中国 + 人 → " + defLong);
+        d2.setGram(g3);
+        r = d2.decode("womenmingtianquzhongguoren", null, null, null);
+        check(r != null && r.words[r.words.length - 1].equals("中国人"), "上文 3 字 + 3 字词(6 个字的键)在模型里 → 用 中国人 这个词 → " + SentenceDecoder.show(r));
+        // 上文不够 3 个字(只有 我们 两个字)时不查这个键,结果不变
+        d.setGram(null);
+        r = d.decode("womenshi", null, null, null);
+        String noCtx = SentenceDecoder.show(r);
+        d.setGram(g3);
+        r = d.decode("womenshi", null, null, null);
+        check(noCtx.equals(SentenceDecoder.show(r)), "上文不够 3 个字:不加分,结果不变 → " + SentenceDecoder.show(r));
+        d.setGram(null);
+
         // ---------------- 混拼
         r = d.decodeMixed("zgren", null, null, null);
         check(r != null && r.text.equals("中国人") && r.letters == 5 && r.words.length == 1, "混拼 zgren → " + SentenceDecoder.show(r));
