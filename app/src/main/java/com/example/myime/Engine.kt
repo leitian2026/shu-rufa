@@ -1178,10 +1178,10 @@ class StrokeEngine(
         val prefix = if (star < 0) code else code.substring(0, star)
         val u = user?.takeIf { it.hasLearned() }
 
-        // 只挑最靠前的 SLOTS 个。排序从高到低:
-        //   我选过的(最近选的最靠前;同音字再看最近几次里出现几次,见 UserFreq.rank) >
-        //   偏好字形的常用字 > 另一种字形的常用字 > 没字频的生僻字(见 StrokeRank);
-        //   同一档里笔画数刚好等于输入的 > 还没打完的;再按字频(2 倍一档);精确字频;笔画短的
+        // 只挑最靠前的 SLOTS 个。排序分档见 StrokeRank.finalKey:
+        //   我在这串笔画下亲手选过的 > 笔画正好写完的字里选过的 > 笔画正好写完的常用字 >
+        //   还没写完的字里选过的(前缀带过来的) > 其余(偏好字形的常用字 > 另一种字形的常用字 > 没字频的生僻字;
+        //   同一档里笔画数刚好等于输入的 > 还没打完的;再按字频(2 倍一档);精确字频;笔画短的)
         val bestId = IntArray(SLOTS)
         val bestKey = LongArray(SLOTS)
         var size = 0
@@ -1194,11 +1194,7 @@ class StrokeEngine(
             // 笔画数刚好等于输入的(用户已经打完了整个字)排在还没打完的前面,再按字频。
             // 以前字频排在"笔画数刚好"前面:前缀(如撇折点)后面接着的常用字有几百个,只留前 80 个,
             // 刚好 3 笔的字(么)字频不够高就被挤出去了,往后翻也没有
-            val key = if (r != 0L) {
-                (1L shl 62) or r
-            } else {
-                StrokeRank.key(freqs[id], if (tfq != null) tfq[id] else 0, trad, len == code.length, len)
-            }
+            val key = StrokeRank.finalKey(r, freqs[id], if (tfq != null) tfq[id] else 0, trad, len == code.length, len)
             if (size == SLOTS && key <= bestKey[SLOTS - 1]) return
             if (!GlyphFilter.accepts(texts[id])) return   // 系统字体没有字形的字不占名额,后面有字形的才补得上来
             var pos = if (size < SLOTS) size else SLOTS - 1

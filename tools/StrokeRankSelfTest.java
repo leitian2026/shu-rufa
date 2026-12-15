@@ -1,6 +1,8 @@
 // 笔画单字排序键(StrokeRank)的自测:不需要 Android,电脑上有 JDK 17+ 即可运行。
 // 在工程根目录执行:
-//   javac -encoding UTF-8 -d /tmp/srtest app/src/main/java/com/example/myime/StrokeRank.java tools/StrokeRankSelfTest.java
+//   D=app/src/main/java/com/example/myime
+//   javac -encoding UTF-8 -d /tmp/srtest $D/Syllabary.java $D/SafeFile.java $D/LearnShare.java $D/UserFreq.java $D/UserChain.java $D/UserWords.java $D/UserChars.java $D/Fuzzy.java \
+//         $D/StrokeRank.java tools/stub/com/example/myime/ErrorHint.java tools/StrokeRankSelfTest.java
 //   java -Dstdout.encoding=UTF-8 -cp /tmp/srtest StrokeRankSelfTest
 // 覆盖:简体优先 / 繁体优先下的字形档;通用字;繁体常用字比生僻字靠前;笔画数刚好、字频、笔画短的次序;
 //       没有繁体字频(旧词库)时和改动前的排序完全一样(随机对比)。

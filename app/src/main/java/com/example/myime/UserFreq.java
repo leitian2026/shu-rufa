@@ -266,6 +266,14 @@ public final class UserFreq {
         return 0L;
     }
 
+    /**
+     * rank() 给出的键是不是「用户在这个编码下亲手选的」:配对档,并且这个词在这个编码最近几次选择的窗口里出现过。
+     * 只是从更长的笔画带过来的前缀配对(窗口里没有)不算。笔画页排序用(StrokeRank.finalKey)。
+     */
+    public static boolean isExplicit(long rank) {
+        return (rank >>> TIER_SHIFT) == TIER_PAIR && ((rank >>> CNT_SHIFT) & 7L) != 0L;
+    }
+
     /** 只看"这个词选过"的排序键(联想里按前缀补全用);没选过返回 0。 */
     public static long textRank(UserFreq u, String text) {
         long tt = u == null ? 0L : u.textStamp(text);
@@ -285,9 +293,11 @@ public final class UserFreq {
     }
 
     /**
-     * 笔画页单字用:选了 text,编码是 code(已经打出的笔画)时,从 minLen 笔到 code 全长,每个前缀都记一笔。
-     * 这样打到三笔、四笔选同一个字,记录会汇到同一批编码里,不会因为输入长度不同而各记各的
-     * (否则在某个长度下偶尔选过的别的字,会压过在别的长度下常选的字)。
+     * 笔画页单字用:选了 text,编码是 code(已经打出的笔画)时,从 minLen 笔到 code 全长,每个前缀都记一笔配对。
+     * 这样打到三笔、四笔选同一个字,下次少打几笔也能把它排到没选过的字前面。
+     * 但只有 code 全长(用户真正打到的那一串)才进这个编码的「最近选择」窗口;前缀只记配对、不进窗口。
+     * 窗口里的就是「用户在这串笔画下亲手选的」(见 isExplicit),不会被从更长笔画带过来的选择顶掉:
+     * 例如在 hs 下选了「十」,之后在 hsh 下选「土」,「十」在 hs 下仍然是亲手选的那个。
      * 一次选字只算一次学习(时间戳、已学次数都只加一次),只在选字的那一下多几次哈希表写入,查询不受影响。
      * code 比 minLen 短时只记 code 本身。
      */
@@ -298,9 +308,10 @@ public final class UserFreq {
         long ts = stamp();
         bumpCount(text, byText.put(text, ts) != null);
         int n = code.length();
-        for (int len = Math.min(Math.max(minLen, 1), n); len <= n; len++) {
-            putPair(len == n ? code : code.substring(0, len), text, ts);
+        for (int len = Math.min(Math.max(minLen, 1), n); len < n; len++) {
+            byPair.put(code.substring(0, len) + "\t" + text, ts);   // 前缀:只记配对
         }
+        putPair(code, text, ts);                                    // 全长:配对 + 最近选择窗口
         dirty = true;
         learned++;
         // 超过上限的整理不在这里做(选字发生在主线程,排序几万条会卡一下),放到 saveIfDirty 里在后台线程做
