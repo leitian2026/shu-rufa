@@ -24,7 +24,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *   3 跟在上一个+上上个词后面我接过的词(两词上下文),按时间;
  *   2 跟在上一个词后面我接过的词(一词上下文),按时间;
  *   1 这个词在别的编码下选过的,按时间。
- * 纯 JDK 代码(不依赖 Android),可以脱离手机单独测试(见 tools/RankSelfTest.java)。
+ * 清理(超过上限时):先丢「只选过一次」的词,选过不止一次的尽量留着;同一档里再丢最久没选的。
+ * 「选过几次」只记词(不记每条配对),存盘时多一种行 C<Tab>词<Tab>次数(只写次数 ≥ 2 的)。
+ * 老版本读到 C 行会跳过(T / P / W 行没变),多机同步导出的行也没变(不带 C)。
+ * 纯 JDK 代码(不依赖 Android),可以脱离手机单独测试(见 tools/RankSelfTest.java、tools/UserFreqKeepSelfTest.java)。
  */
 public final class UserFreq {
     /** 每个编码保留最近几次选择,用来数"最近出现几次"。 */
@@ -42,6 +45,7 @@ public final class UserFreq {
 
     private static final int MAX_ENTRIES = 20_000;
     private static final int MAX_PAIRS = MAX_ENTRIES * 4;
+    private static final int MAX_COUNT = 1000;   // 「选过几次」的上限(只用来分「一次」和「不止一次」,数大了没意义)
 
     /** 一个编码最近的几次选择,新的在前。不可变,更新时整个换掉,读的时候不用加锁。 */
     private static final class Win {
@@ -58,6 +62,7 @@ public final class UserFreq {
     private final ConcurrentHashMap<String, Long> byText = new ConcurrentHashMap<>();   // 词 -> 最后一次选的时间
     private final ConcurrentHashMap<String, Long> byPair = new ConcurrentHashMap<>();   // "编码\t词" -> 最后一次选的时间
     private final ConcurrentHashMap<String, Win> byCode = new ConcurrentHashMap<>();    // 编码 -> 最近几次选择
+    private final ConcurrentHashMap<String, Integer> byCount = new ConcurrentHashMap<>();   // 词 -> 选过几次(只放 ≥ 2 的;不在里面 = 一次);只在本机,清理时用
     private boolean dirty = false;
     private long last = 0L;
     private volatile boolean loaded = false;
@@ -99,6 +104,9 @@ public final class UserFreq {
                         if (ts > 0 && !p[1].isEmpty() && !p[2].isEmpty()) byPair.put(p[1] + "\t" + p[2], ts);
                     } else if (p.length == 4 && p[0].equals("W")) {
                         if (parseTs(p[3]) > 0 && !p[1].isEmpty() && !p[2].isEmpty()) win.add(p);
+                    } else if (p.length == 3 && p[0].equals("C")) {
+                        int n = countOf(p[2]);
+                        if (n >= 2 && !p[1].isEmpty()) byCount.put(p[1], Math.min(n, MAX_COUNT));
                     } else if (p.length == 3 && p[0].equals("t")) {
                         oldText.add(p);
                     } else if (p.length == 4 && p[0].equals("p")) {
@@ -114,6 +122,7 @@ public final class UserFreq {
             } else if (file.isFile()) {
                 ErrorHint.INSTANCE.set("learn", "用词习惯文件已损坏且没有可用备份,原文件另存为 " + file.getName() + ".corrupt");
             }
+            byCount.keySet().retainAll(byText.keySet());   // 词已经不在了就不留次数
             for (long v : byText.values()) if (v > last) last = v;
             for (long v : byPair.values()) if (v > last) last = v;
         } catch (Exception e) {
@@ -146,7 +155,11 @@ public final class UserFreq {
         oldText.sort(Comparator.comparingInt(p -> countOf(p[2])));
         long ts = 0;
         for (String[] p : oldText) {
-            if (!p[1].isEmpty()) byText.putIfAbsent(p[1], ++ts);
+            if (!p[1].isEmpty()) {
+                byText.putIfAbsent(p[1], ++ts);
+                int n = countOf(p[2]);
+                if (n >= 2) byCount.putIfAbsent(p[1], Math.min(n, MAX_COUNT));   // 老版本存的是次数:选得多的接着受保护
+            }
         }
         oldPair.sort(Comparator.comparingInt(p -> countOf(p[3])));
         ts = 0;
@@ -264,7 +277,7 @@ public final class UserFreq {
         if (badChars(text) || badChars(code)) return;
         ensureLoaded();
         long ts = stamp();
-        byText.put(text, ts);
+        bumpCount(text, byText.put(text, ts) != null);
         putPair(code, text, ts);
         dirty = true;
         learned++;
@@ -283,7 +296,7 @@ public final class UserFreq {
         if (badChars(text) || badChars(code)) return;
         ensureLoaded();
         long ts = stamp();
-        byText.put(text, ts);
+        bumpCount(text, byText.put(text, ts) != null);
         int n = code.length();
         for (int len = Math.min(Math.max(minLen, 1), n); len <= n; len++) {
             putPair(len == n ? code : code.substring(0, len), text, ts);
@@ -291,6 +304,12 @@ public final class UserFreq {
         dirty = true;
         learned++;
         // 超过上限的整理不在这里做(选字发生在主线程,排序几万条会卡一下),放到 saveIfDirty 里在后台线程做
+    }
+
+    /** 这个词又被选了一次:之前选过(byText 里已有)就记成「不止一次」。调用方已加锁。 */
+    private void bumpCount(String text, boolean pickedBefore) {
+        if (!pickedBefore) return;
+        byCount.merge(text, 2, (old, two) -> old < MAX_COUNT ? old + 1 : old);
     }
 
     /** 记一条「编码 + 词」:更新配对时间,并把这个词放到这个编码的最近几次选择最前面。调用方已加锁。 */
@@ -314,21 +333,52 @@ public final class UserFreq {
         return learned;
     }
 
-    /** 超过上限:删最久没用的,留 3/4。 */
+    /** 清理时排序用:一条记录、最后一次选的时间、是不是「选过不止一次」。 */
+    private static final class Row {
+        final String key;
+        final long ts;
+        final boolean repeated;
+
+        Row(String key, long ts, boolean repeated) {
+            this.key = key;
+            this.ts = ts;
+            this.repeated = repeated;
+        }
+    }
+
+    /** 要留的排前面:选过不止一次的在前,同一档里最近选的在前。 */
+    private static final Comparator<Row> KEEP_FIRST = (a, b) -> {
+        if (a.repeated != b.repeated) return a.repeated ? -1 : 1;
+        return Long.compare(b.ts, a.ts);
+    };
+
+    /**
+     * 超过上限:留 3/4,其余删掉。留哪些:选过不止一次的词(和它们的配对)优先,同一档里最近选的优先;
+     * 所以偶尔只选了一次的词先被清掉,常选的词不会因为一阵子没打就整批消失。
+     * 配对按它的词算档:词是「不止一次」的,它的配对也在前一档。
+     */
     private void prune() {
         if (byText.size() > MAX_ENTRIES) {
-            List<Map.Entry<String, Long>> es = new ArrayList<>(byText.entrySet());
-            es.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+            List<Row> rows = new ArrayList<>(byText.size());
+            for (Map.Entry<String, Long> e : byText.entrySet()) {
+                rows.add(new Row(e.getKey(), e.getValue(), byCount.containsKey(e.getKey())));
+            }
+            rows.sort(KEEP_FIRST);
             Set<String> drop = new HashSet<>();
-            for (int i = MAX_ENTRIES * 3 / 4; i < es.size(); i++) drop.add(es.get(i).getKey());
+            for (int i = MAX_ENTRIES * 3 / 4; i < rows.size(); i++) drop.add(rows.get(i).key);
             byText.keySet().removeAll(drop);
+            byCount.keySet().removeAll(drop);
             byPair.keySet().removeIf(k -> drop.contains(k.substring(k.indexOf('\t') + 1)));
         }
         if (byPair.size() > MAX_PAIRS) {
-            List<Map.Entry<String, Long>> es = new ArrayList<>(byPair.entrySet());
-            es.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+            List<Row> rows = new ArrayList<>(byPair.size());
+            for (Map.Entry<String, Long> e : byPair.entrySet()) {
+                String k = e.getKey();
+                rows.add(new Row(k, e.getValue(), byCount.containsKey(k.substring(k.indexOf('\t') + 1))));
+            }
+            rows.sort(KEEP_FIRST);
             Set<String> drop = new HashSet<>();
-            for (int i = MAX_PAIRS * 3 / 4; i < es.size(); i++) drop.add(es.get(i).getKey());
+            for (int i = MAX_PAIRS * 3 / 4; i < rows.size(); i++) drop.add(rows.get(i).key);
             byPair.keySet().removeAll(drop);
         }
         // 窗口里只留还有记录的(编码, 词)
@@ -520,6 +570,9 @@ public final class UserFreq {
                             w.write("W\t" + e.getKey() + "\t" + x.texts[i] + "\t" + x.stamps[i] + "\n");
                         }
                     }
+                    for (Map.Entry<String, Integer> e : byCount.entrySet()) {
+                        if (byText.containsKey(e.getKey())) w.write("C\t" + e.getKey() + "\t" + e.getValue() + "\n");
+                    }
                 });
                 ErrorHint.INSTANCE.clear("learn");
             } catch (Exception e) {
@@ -538,6 +591,7 @@ public final class UserFreq {
                 byText.clear();
                 byPair.clear();
                 byCode.clear();
+                byCount.clear();
                 dirty = false;
                 SafeFile.deleteAll(file);
             }
