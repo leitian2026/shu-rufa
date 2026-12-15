@@ -1559,10 +1559,37 @@ class MyImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    /**
+     * 新的一段拼音输入开始时读一次光标前面紧挨着的中文(最多 8 个字),给拼音候选按上文排序用(见 PinyinEngine.cursorCtx)。
+     * 一段输入只读这一次,不是每个键都读;不记录输入的字的地方(allowLearn 为假)、翻译框开着时不读。
+     */
+    private fun readCursorCtx(ic: InputConnection) {
+        val eng = pinyinEngine as? PinyinEngine ?: return
+        if (!allowLearn || transActive) {
+            eng.cursorCtx = null
+            return
+        }
+        val s = try {
+            ic.getTextBeforeCursor(8, 0)
+        } catch (e: Exception) {
+            null
+        }
+        if (s == null) {
+            eng.cursorCtx = null
+            return
+        }
+        var i = s.length
+        while (i > 0 && s[i - 1].code in 0x4E00..0x9FFF) i--
+        eng.cursorCtx = s.substring(i)
+    }
+
     private fun typeChar(t: String) {
         val ic = currentInputConnection ?: return
         if (mode == Mode.PINYIN && t.length == 1 && t[0] in 'a'..'z') {
-            if (composing.isEmpty()) resetFilter()   // 新的一段输入,上一段留下的筛选不带过来
+            if (composing.isEmpty()) {
+                resetFilter()   // 新的一段输入,上一段留下的筛选不带过来
+                readCursorCtx(ic)
+            }
             if (chunkSel >= 0 && editChunkCode(t[0])) return   // 点中了一个词块:打的字母接在这一块拼音后面,只改这一块
             lastOwnEditAt = SystemClock.uptimeMillis()   // 正在打字:这段时间网页迟到的光标回调不能清掉预览条里的词
             val before = composing.length

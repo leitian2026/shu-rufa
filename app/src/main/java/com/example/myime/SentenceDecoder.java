@@ -165,6 +165,21 @@ public final class SentenceDecoder {
         return s;
     }
 
+    /**
+     * 同一串拼音下,几个候选词按上文重排用的分数(和整句里每个词的分数同一把尺子:对数词频 + 搭配分)。
+     * ctxText = 光标前面的中文(越近越靠后,至少 1 个字);tail3 = ctxText 最后 GramPack.CTX_CHARS 个字,不够就传 null。
+     * 没有搭配模型时只剩词频。同一组候选(拼音相同)之间比大小才有意义。
+     */
+    public double ctxWordScore(int id, String ctxText, String tail3) {
+        double s = Math.log(Math.max(freqs[id], 1)) - logTotal;
+        GramPack gp = gram;
+        if (gp != null && ctxText != null && !ctxText.isEmpty()) {
+            s += GRAM_WEIGHT * gp.pairScore(ctxText, texts[id]);
+            if (tail3 != null && gp.hasContext(tail3, texts[id])) s += GRAM_CTX_BONUS;
+        }
+        return s;
+    }
+
     private static final java.util.List<Result> EMPTY = java.util.Collections.emptyList();
 
     /** 最好的一句(至少两个词);没有返回 null。 */

@@ -124,6 +124,12 @@ class PinyinEngine(
     /** 上一个、上上个上屏的中文词(联想/排序的上下文),和我的"接词"习惯。服务端设置。 */
     @Volatile var prev: String? = null
     @Volatile var prev2: String? = null
+    /**
+     * 这一段输入开始时,光标前面紧挨着的中文(最多 8 个字,遇到非汉字就断开;"" = 读到了但光标前不是汉字,null = 没读到)。
+     * 键盘服务在每段输入的第一个字母时读一次。prev / prev2 只记「通过本输入法上屏的词」,换了输入框、
+     * 挪了光标、用别的方式输入过之后就断了,这个补上;见 contextText()。
+     */
+    @Volatile var cursorCtx: String? = null
     @Volatile var chain: UserChain? = null
 
     private val compactKeys: Array<String>
@@ -686,7 +692,7 @@ class PinyinEngine(
         val end0 = p + '\u0000'
         val endF = p + '\uffff'
         val fuzzyRoom = if (fi != null && cn != null) maxOf(maxC / 3, 1) else 0   // 给模糊匹配的词留位置(同 queryRaw)
-        add(top(compactKeys, compactIds, p, end0, cutsArr, ctx, p, accept), p.length, maxC - fuzzyRoom)
+        add(exactTop(p, cutsArr, ctx, accept), p.length, maxC - fuzzyRoom)
         if (fi != null && cn != null) {
             add(top(fi.keys, fi.ids, cn.canon, cn.canon + '\u0000', emptyList(), ctx, p, accept), p.length, maxC)
         }
@@ -836,7 +842,7 @@ class PinyinEngine(
         val endF = p + '\uffff'
         // 开着模糊音时给模糊匹配的词留位置:常见音节(zi / si …)精确匹配的词就能塞满候选上限,不留的话模糊的词永远排不进来
         val fuzzyRoom = if (fi != null && cn != null) maxOf(maxC / 3, 1) else 0
-        add(top(compactKeys, compactIds, p, end0, cuts, ctx), p.length, maxC - fuzzyRoom)
+        add(exactTop(p, cuts, ctx, null), p.length, maxC - fuzzyRoom)
         val hadExact = out.isNotEmpty()   // 整串正好是词库里的一个词
         if (fi != null && cn != null) {
             add(top(fi.keys, fi.ids, cn.canon, cn.canon + '\u0000', emptyList(), ctx, p), p.length, maxC)
@@ -1001,6 +1007,59 @@ class PinyinEngine(
     }
 
     /**
+     * 当前输入的上文(中文):优先用 prev2 + prev(本输入法刚上屏的词,包括这一段里已经选好、还没上屏的);
+     * 光标前读到的更长、并且正好以它们结尾时用光标前的(多出几个字,三字搭配才查得到);
+     * 没有 prev 时(新输入框、挪过光标、别的方式输入过)用光标前读到的。都没有返回 ""。
+     */
+    private fun contextText(): String {
+        val pv = prev
+        val c = cursorCtx
+        if (pv == null) return c ?: ""
+        val p2 = prev2
+        val base = if (p2 != null) p2 + pv else pv
+        return if (c != null && c.length > base.length && c.endsWith(base)) c else base
+    }
+
+    /**
+     * 整串精确匹配的词。有上文并且装了搭配模型时,多挑一些(CTX_POOL 个)再按上文重排;
+     * 否则和直接调 top 完全一样(不多做任何事)。
+     */
+    private fun exactTop(p: String, cuts: List<Int>, ctx: Map<String, Long>?, accept: TextFilter?): List<Int> {
+        val end0 = p + '\u0000'
+        if (gramPack == null) return top(compactKeys, compactIds, p, end0, cuts, ctx, p, accept)
+        val ct = contextText()
+        if (ct.isEmpty()) return top(compactKeys, compactIds, p, end0, cuts, ctx, p, accept)
+        val ids = top(compactKeys, compactIds, p, end0, cuts, ctx, p, accept, maxOf(maxCandidates, CTX_POOL))
+        return rerankByContext(ids, ct, p, ctx)
+    }
+
+    /**
+     * 同一串拼音的几个词按上文重排:我选过的(含我常接在上一个词后面的)原样排最前,其余的按
+     * 「对数词频 + 搭配分」从高到低(分数和整句里每个词的分数同一把尺子,见 SentenceDecoder.ctxWordScore);
+     * 分数相同的保持原来的词频顺序。ids 已经是 top 排好的顺序。
+     */
+    private fun rerankByContext(ids: List<Int>, ct: String, code: String, ctx: Map<String, Long>?): List<Int> {
+        if (ids.size < 2) return ids
+        val u = user?.takeIf { it.hasLearned() }
+        val boosted = u != null || ctx != null
+        val win = u?.recent(code)
+        val mine = ArrayList<Int>()
+        val rest = ArrayList<Int>()
+        for (id in ids) {
+            val learned = boosted && UserFreq.rank(u, code, texts[id], win, ctx?.get(texts[id]) ?: 0L) != 0L
+            if (learned) mine.add(id) else rest.add(id)
+        }
+        if (rest.size < 2) return ids
+        val sd = sentence
+        val tail3 = if (ct.length >= GramPack.CTX_CHARS) ct.substring(ct.length - GramPack.CTX_CHARS) else null
+        val scored = rest.map { Pair(it, sd.ctxWordScore(it, ct, tail3)) }.sortedByDescending { it.second }
+        val out = ArrayList<Int>(ids.size)
+        out.addAll(mine)
+        for (s in scored) out.add(s.first)
+        return out
+    }
+
+    /**
      * 只挑出最靠前的 MAX 个(我选过的优先,其余按词频),用一个小的有序数组,不对整个区间排序。
      * 输入 a、zh 这种很短的前缀时,匹配的条目可能有几万条,全排序很费 CPU。
      */
@@ -1009,6 +1068,7 @@ class PinyinEngine(
         ctx: Map<String, Long>? = null,
         code: String = from,   // 查学习记录用的编码;模糊音查规范形索引时 from 是折叠后的,code 是用户实际打的
         accept: TextFilter? = null,   // 笔画筛选:不要的词在挑选时就不进候选池,这样筛出来的仍是满额的前几名(不是先取前 30 再筛)
+        cap: Int = maxCandidates,     // 最多挑几个;按上文重排时要多挑一些(见 exactTop)
     ): List<Int> {
         val lo = lowerBound(keys, from)
         val hi = lowerBound(keys, to)
@@ -1016,7 +1076,7 @@ class PinyinEngine(
         val u = user?.takeIf { it.hasLearned() }   // 没学过任何词就完全不查表
         val boosted = u != null || ctx != null
         val win = u?.recent(code)   // 这个编码最近几次的选择,整次查询取一次
-        val maxC = maxCandidates
+        val maxC = cap
         val bestId = IntArray(maxC)
         val bestKey = LongArray(maxC)
         var size = 0
@@ -1081,6 +1141,7 @@ class PinyinEngine(
         const val MAX = 30   // 候选上限的默认值
         const val MIN_CANDIDATES = 10
         const val MAX_CANDIDATES = 100
+        const val CTX_POOL = 60   // 按上文重排时,整串精确匹配的词先挑多少个进池子(同音字几百个,常用的前 60 个够了;显示的数量仍受候选上限限制)
         const val PARTIAL_MAX = 8
         const val SENTENCE_MIN = 5   // 少于这么多字母不拼整句
         const val SENTENCE_MIN_EXACT = 6   // 整串本来就是词库里的词时,至少这么长才再查整句(给歧义切分)
